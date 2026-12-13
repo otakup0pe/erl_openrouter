@@ -53,7 +53,7 @@ ToolResult = openrouter_tools:encode_tool_result_message(
 
 ## Error Handling
 
-All native API errors return `{error, #api_error{}}` with a `type` atom and
+All first party API errors return `{error, #api_error{}}` with a `type` atom and
 `metadata` map. Local failures such as missing auth or exhausted in-flight
 capacity carry `source => local`; upstream errors carry `source => remote`.
 
@@ -136,7 +136,7 @@ take precedence over their application settings. Additional client options:
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `max_retries` | `3` | Retries after the first attempt for native request/response calls. Chat can override it per request. Streams make one attempt. |
+| `max_retries` | `3` | Retries after the first attempt for first party request/response calls. Chat can override it per request. Streams make one attempt. |
 | `backoff_base` | `1000` | First backoff delay (ms); doubles per attempt, with jitter |
 | `backoff_max` | `30000` | Ceiling on the backoff delay (ms) |
 | `extra_headers` | `[]` | Extra HTTP headers added to every request |
@@ -150,13 +150,13 @@ take precedence over their application settings. Additional client options:
 ].
 ```
 
-For native retries, a `Retry-After` header wins when it is
+For first party retries, a `Retry-After` header wins when it is
 longer than the computed backoff.
 
 ### External admission and resilience
 
 `erl_openrouter` does not own a token bucket or circuit breaker. Standalone
-chat and other native request/response calls use
+chat and other first party request/response calls use
 the client options above. For route-scoped admission, rate limiting, circuit
 breaking, and telemetry, configure an external orchestrator such as Lachesis
 and register `openrouter_backend` there. Keep that configuration in the

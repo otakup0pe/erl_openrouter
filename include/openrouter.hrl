@@ -46,7 +46,7 @@
 
 -record(api_error, {
     %% External orchestrators may return capability or backend-contract
-    %% failures through openrouter:chat/2's native error translation.
+    %% failures through openrouter:chat/2's first party error translation.
     type :: auth_error | rate_limited | insufficient_credits
           | forbidden | server_error | timeout | connect_failed | parse_error
           | malformed_response | worker_crashed | overloaded | circuit_open

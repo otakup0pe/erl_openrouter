@@ -39,7 +39,7 @@ Two commonly adjusted settings. The full set, with defaults, is in the
 * `timeout` (default `30000`) -- HTTP request timeout in milliseconds.
 * `max_in_flight` (default `50`) -- Maximum concurrent requests before backpressure kicks in.
 
-Native chat, embeddings and other request/response calls use the client's
+First party chat, embeddings and other request/response calls use the client's
 retry and backoff settings. A stream is one attempt. The
 `erl_llm_backend` chat and embeddings callbacks each make exactly one upstream
 attempt and return provider-neutral values so an external orchestrator owns
