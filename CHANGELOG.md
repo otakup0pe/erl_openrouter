@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Move rate limiting, circuit breaking, and route telemetry to the orchestrator.
-  Native requests retain their retry and backoff settings.
+  First party requests retain their retry and backoff settings.
 
 ## [0.1.0] - 2026-04-22
 
