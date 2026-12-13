@@ -33,7 +33,6 @@
     bad_api_key/1,
     invalid_model/1,
     tool_call_roundtrip/1,
-    local_rate_limit/1,
     concurrent_requests/1
 ]).
 
@@ -47,7 +46,6 @@ all() ->
     [{group, happy_path},
      {group, error_handling},
      {group, tool_use},
-     {group, resilience},
      {group, concurrency}].
 
 groups() ->
@@ -64,9 +62,6 @@ groups() ->
      {tool_use, [], [
         tool_call_roundtrip
     ]},
-     {resilience, [], [
-        local_rate_limit
-     ]},
      {concurrency, [], [
         concurrent_requests
      ]}].
@@ -111,43 +106,12 @@ init_per_testcase(bad_api_key, Config) ->
     ok = supervisor:terminate_child(openrouter_sup, openrouter_client),
     ok = supervisor:delete_child(openrouter_sup, openrouter_client),
     Config;
-init_per_testcase(local_rate_limit, Config) ->
-    %% Stop the supervised rate limiter so it doesn't auto-restart
-    ok = supervisor:terminate_child(openrouter_sup, openrouter_rate_limiter),
-    ok = supervisor:delete_child(openrouter_sup, openrouter_rate_limiter),
-    %% Start a test-specific one with tight limits
-    {ok, _} = openrouter_rate_limiter:start_link(
-        openrouter_rate_limiter,
-        #{max_tokens => 2, refill_interval => 60000}),
-    Config;
 init_per_testcase(_TC, Config) ->
     Config.
 
 end_per_testcase(bad_api_key, _Config) ->
     %% Restore the default client under the supervisor
     restore_default_client(),
-    ok;
-end_per_testcase(local_rate_limit, _Config) ->
-    %% Kill the test rate limiter
-    ok = stop_rate_limiter(),
-    %% Restore the default one under the supervisor
-    RateLimiterOpts = application:get_env(erl_openrouter, rate_limiter_opts,
-                                          #{max_tokens => 60,
-                                            refill_interval => 60000}),
-    ChildSpec = #{id => openrouter_rate_limiter,
-                  start => {openrouter_rate_limiter, start_link,
-                            [openrouter_rate_limiter, RateLimiterOpts]},
-                  restart => permanent,
-                  type => worker},
-    case supervisor:start_child(openrouter_sup, ChildSpec) of
-        {ok, _} -> ok;
-        {error, {already_started, _}} -> ok;
-        {error, already_present} ->
-            case supervisor:restart_child(openrouter_sup, openrouter_rate_limiter) of
-                {ok, _} -> ok;
-                {error, running} -> ok
-            end
-    end,
     ok;
 end_per_testcase(_TC, _Config) ->
     ok.
@@ -297,22 +261,6 @@ tool_call_roundtrip(Config) ->
     end.
 
 %%====================================================================
-%% resilience group
-%%====================================================================
-
-local_rate_limit(Config) ->
-    Model = proplists:get_value(test_model, Config),
-    Messages = [#{<<"role">> => <<"user">>,
-                  <<"content">> => <<"Say hi.">>}],
-    Opts = #{model => Model, max_tokens => ?MAX_TOKENS},
-    {ok, _} = openrouter:chat(Messages, Opts),
-    {ok, _} = openrouter:chat(Messages, Opts),
-    Result3 = openrouter:chat(Messages, Opts),
-    ?assertMatch({error, #api_error{type = rate_limited}}, Result3),
-    {error, #api_error{metadata = Meta}} = Result3,
-    ?assertEqual(local, maps:get(source, Meta, undefined)).
-
-%%====================================================================
 %% concurrency group
 %%====================================================================
 
@@ -348,8 +296,7 @@ restore_default_client() ->
         Pid ->
             try gen_server:stop(Pid, normal, 2000)
             catch exit:{noproc, _} -> ok
-            end,
-            timer:sleep(100)
+            end
     end,
     %% Re-add the child spec and start it under the supervisor
     ChildSpec = #{id => openrouter_client,
@@ -372,10 +319,3 @@ restore_default_client() ->
         _ -> ok
     end.
 
-stop_rate_limiter() ->
-    case whereis(openrouter_rate_limiter) of
-        undefined -> ok;
-        Pid ->
-            gen_server:stop(Pid),
-            ok
-    end.

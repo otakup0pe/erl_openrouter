@@ -112,7 +112,41 @@ tool_call_response_test() ->
     ?assertEqual(<<"get_weather">>,
                  maps:get(<<"name">>, maps:get(<<"function">>, ToolCall))).
 
-%% --- Content normalization tests (extended thinking support) ---
+malformed_tool_call_shapes_are_rejected_test() ->
+    InvalidToolCalls = [
+        #{<<"id">> => <<"call-1">>},
+        [<<"not an object">>],
+        [#{
+            <<"id">> => <<"call-1">>,
+            <<"function">> => #{<<"name">> => <<"lookup">>}
+        }],
+        [#{
+            <<"id">> => <<"call-1">>,
+            <<"function">> => #{
+                <<"name">> => <<"lookup">>,
+                <<"arguments">> => [<<"not">>, <<"an">>, <<"object">>]
+            }
+        }]
+    ],
+    lists:foreach(
+        fun(ToolCalls) ->
+            {ok, Json} = openrouter_json:encode(#{
+                <<"id">> => <<"gen-malformed-tool">>,
+                <<"choices">> => [#{
+                    <<"message">> => #{
+                        <<"role">> => <<"assistant">>,
+                        <<"content">> => null,
+                        <<"tool_calls">> => ToolCalls
+                    },
+                    <<"finish_reason">> => <<"tool_calls">>
+                }]
+            }),
+            {error, Error} = openrouter_chat:parse_response(Json),
+            ?assertEqual(malformed_response, Error#api_error.type)
+        end,
+        InvalidToolCalls).
+
+%% --- Raw content preservation and text extraction ---
 
 %% Standard binary content passes through unchanged.
 content_normalization_binary_test() ->
@@ -133,9 +167,9 @@ content_normalization_binary_test() ->
     ?assertEqual(<<"Hello world">>,
                  maps:get(<<"content">>, maps:get(<<"message">>, Choice))).
 
-%% Content blocks format (extended thinking models). The text block
-%% should be extracted and content normalized to a plain binary.
-content_normalization_blocks_test() ->
+%% Content blocks remain intact for provider replay while the
+%% neutral extractor yields their visible text.
+content_blocks_are_preserved_test() ->
     {ok, Json} = openrouter_json:encode(#{
         <<"id">> => <<"gen-norm-2">>,
         <<"model">> => <<"anthropic/claude-sonnet-4-6">>,
@@ -156,10 +190,13 @@ content_normalization_blocks_test() ->
     {ok, Response} = openrouter_chat:parse_response(Json),
     [Choice] = Response#chat_response.choices,
     Content = maps:get(<<"content">>, maps:get(<<"message">>, Choice)),
-    ?assertEqual(<<"{\"title\": \"Result\"}">>, Content).
+    ?assert(is_list(Content)),
+    ?assertEqual(
+        <<"{\"title\": \"Result\"}">>,
+        openrouter_chat:extract_text_content(Choice)).
 
 %% Multiple text blocks are concatenated with newline separator.
-content_normalization_multiple_text_blocks_test() ->
+multiple_text_blocks_are_preserved_test() ->
     {ok, Json} = openrouter_json:encode(#{
         <<"id">> => <<"gen-norm-3">>,
         <<"model">> => <<"test">>,
@@ -178,10 +215,13 @@ content_normalization_multiple_text_blocks_test() ->
     {ok, Response} = openrouter_chat:parse_response(Json),
     [Choice] = Response#chat_response.choices,
     Content = maps:get(<<"content">>, maps:get(<<"message">>, Choice)),
-    ?assertEqual(<<"Part 1\nPart 2">>, Content).
+    ?assert(is_list(Content)),
+    ?assertEqual(
+        <<"Part 1\nPart 2">>,
+        openrouter_chat:extract_text_content(Choice)).
 
-%% Content blocks with only thinking (no text block) normalizes to null.
-content_normalization_thinking_only_test() ->
+%% Thinking-only content stays intact; text extraction yields null.
+thinking_only_content_is_preserved_test() ->
     {ok, Json} = openrouter_json:encode(#{
         <<"id">> => <<"gen-norm-4">>,
         <<"model">> => <<"test">>,
@@ -200,7 +240,8 @@ content_normalization_thinking_only_test() ->
     {ok, Response} = openrouter_chat:parse_response(Json),
     [Choice] = Response#chat_response.choices,
     Content = maps:get(<<"content">>, maps:get(<<"message">>, Choice)),
-    ?assertEqual(null, Content).
+    ?assert(is_list(Content)),
+    ?assertEqual(null, openrouter_chat:extract_text_content(Choice)).
 
 %% Null content with reasoning_content fallback field.
 content_normalization_reasoning_content_test() ->
@@ -220,7 +261,10 @@ content_normalization_reasoning_content_test() ->
     {ok, Response} = openrouter_chat:parse_response(Json),
     [Choice] = Response#chat_response.choices,
     Content = maps:get(<<"content">>, maps:get(<<"message">>, Choice)),
-    ?assertEqual(<<"The answer is 42.">>, Content).
+    ?assertEqual(null, Content),
+    ?assertEqual(
+        <<"The answer is 42.">>,
+        openrouter_chat:extract_text_content(Choice)).
 
 %% Null content with no fallback remains null (e.g. tool_calls response).
 content_normalization_null_no_fallback_test() ->

@@ -44,11 +44,10 @@ parse_response(Body) ->
             RawChoices = maps:get(<<"choices">>, Map, []),
             case validate_choices(RawChoices) of
                 ok ->
-                    Choices = normalize_choices_content(RawChoices),
                     Response = #chat_response{
                         id = maps:get(<<"id">>, Map, undefined),
                         model = maps:get(<<"model">>, Map, undefined),
-                        choices = Choices,
+                        choices = RawChoices,
                         usage = maps:get(<<"usage">>, Map, #{}),
                         cost = maps:get(<<"cost">>, Map, undefined)
                     },
@@ -84,20 +83,6 @@ extract_text_content(_) ->
     null.
 
 %% ---- Internal -------------------------------------------------------
-
-%% Normalize content in all choices so downstream consumers always
-%% see a binary or null in message.content, never a content blocks list.
-normalize_choices_content(Choices) ->
-    [normalize_choice_content(C) || C <- Choices].
-
-normalize_choice_content(#{<<"message">> := Msg} = Choice) ->
-    Choice#{<<"message">> => normalize_message(Msg)};
-normalize_choice_content(Choice) ->
-    Choice.
-
-normalize_message(Msg) ->
-    Content = normalize_message_content(Msg),
-    Msg#{<<"content">> => Content}.
 
 normalize_message_content(Msg) ->
     case maps:get(<<"content">>, Msg, null) of
@@ -160,29 +145,131 @@ maybe_add_tool_choice(Opts, Map) ->
             end
     end.
 
-%% When the model chose to call tools, the response choice MUST
-%% carry a tool_calls array. Missing it is a malformed response;
-%% surface it rather than silently returning an empty list.
-validate_choices([]) -> ok;
 validate_choices(Choices) when is_list(Choices) ->
-    validate_choices_1(Choices).
+    validate_choices_1(Choices);
+validate_choices(Choices) when not is_list(Choices) ->
+    malformed_response(
+        {choices_not_array, Choices},
+        <<"response.choices must be an array">>).
 
-validate_choices_1([]) -> ok;
+validate_choices_1([]) ->
+    ok;
 validate_choices_1([Choice | Rest]) when is_map(Choice) ->
-    Reason = maps:get(<<"finish_reason">>, Choice, undefined),
-    case Reason of
-        <<"tool_calls">> ->
-            Msg = maps:get(<<"message">>, Choice, #{}),
-            case maps:get(<<"tool_calls">>, Msg, undefined) of
-                undefined ->
-                    {error, #api_error{
-                        type = malformed_response,
-                        message = <<"finish_reason=tool_calls but message.tool_calls missing">>,
-                        metadata = #{reason => {malformed_response, missing_tool_calls}}
-                    }};
-                _ -> validate_choices_1(Rest)
-            end;
-        _ -> validate_choices_1(Rest)
+    case validate_choice(Choice) of
+        ok -> validate_choices_1(Rest);
+        {error, #api_error{}} = Error -> Error
     end;
-validate_choices_1([_ | Rest]) ->
-    validate_choices_1(Rest).
+validate_choices_1([Choice | _Rest]) when not is_map(Choice) ->
+    malformed_response(
+        {choice_not_object, Choice},
+        <<"response choice must be an object">>);
+validate_choices_1(ImproperTail) when not is_list(ImproperTail) ->
+    malformed_response(
+        {choices_improper_list, ImproperTail},
+        <<"response.choices must be a proper array">>).
+
+validate_choice(Choice) ->
+    FinishReason = maps:get(<<"finish_reason">>, Choice, undefined),
+    case validate_finish_reason(FinishReason) of
+        ok ->
+            case maps:find(<<"message">>, Choice) of
+                {ok, Message} when is_map(Message) ->
+                    validate_message(Message, FinishReason);
+                {ok, Message} when not is_map(Message) ->
+                    malformed_response(
+                        {message_not_object, Message},
+                        <<"choice.message must be an object">>);
+                error ->
+                    malformed_response(
+                        missing_message,
+                        <<"choice.message is required">>)
+            end;
+        {error, #api_error{}} = Error ->
+            Error
+    end.
+
+validate_finish_reason(undefined) -> ok;
+validate_finish_reason(null) -> ok;
+validate_finish_reason(Reason) when is_binary(Reason) -> ok;
+validate_finish_reason(Reason) when not is_binary(Reason) ->
+    malformed_response(
+        {finish_reason_not_string, Reason},
+        <<"choice.finish_reason must be a string or null">>).
+
+validate_message(Message, FinishReason) ->
+    case validate_message_content(Message) of
+        ok -> validate_message_tool_calls(Message, FinishReason);
+        {error, #api_error{}} = Error -> Error
+    end.
+
+validate_message_content(Message) ->
+    case maps:get(<<"content">>, Message, null) of
+        Content when is_binary(Content); is_list(Content) ->
+            ok;
+        null ->
+            case maps:get(<<"reasoning_content">>, Message, undefined) of
+                Reasoning when is_binary(Reasoning) -> ok;
+                undefined -> ok;
+                null -> ok;
+                Reasoning ->
+                    malformed_response(
+                        {reasoning_content_not_string, Reasoning},
+                        <<"message.reasoning_content must be a string or null">>)
+            end;
+        Content ->
+            malformed_response(
+                {content_invalid, Content},
+                <<"message.content must be a string, block array, or null">>)
+    end.
+
+validate_message_tool_calls(Message, FinishReason) ->
+    case maps:find(<<"tool_calls">>, Message) of
+        error when FinishReason =:= <<"tool_calls">> ->
+            malformed_response(
+                missing_tool_calls,
+                <<"finish_reason=tool_calls but message.tool_calls missing">>);
+        {ok, []} when FinishReason =:= <<"tool_calls">> ->
+            malformed_response(
+                empty_tool_calls,
+                <<"finish_reason=tool_calls but message.tool_calls is empty">>);
+        error ->
+            ok;
+        {ok, ToolCalls} when is_list(ToolCalls) ->
+            validate_tool_calls(ToolCalls);
+        {ok, ToolCalls} when not is_list(ToolCalls) ->
+            malformed_response(
+                {tool_calls_not_array, ToolCalls},
+                <<"message.tool_calls must be an array">>)
+    end.
+
+validate_tool_calls([]) ->
+    ok;
+validate_tool_calls([#{
+    <<"id">> := Id,
+    <<"function">> := #{
+        <<"name">> := Name,
+        <<"arguments">> := Arguments
+    }
+} | Rest])
+        when is_binary(Id), is_binary(Name),
+             (is_binary(Arguments) orelse is_map(Arguments)) ->
+    validate_tool_calls(Rest);
+validate_tool_calls([ToolCall | _Rest]) when is_map(ToolCall) ->
+    malformed_response(
+        {invalid_tool_call, ToolCall},
+        <<"tool call requires binary id, function.name, and object or JSON arguments">>);
+validate_tool_calls([ToolCall | _Rest]) when not is_map(ToolCall) ->
+    malformed_response(
+        {tool_call_not_object, ToolCall},
+        <<"tool call must be an object">>);
+validate_tool_calls(ImproperTail) when not is_list(ImproperTail) ->
+    malformed_response(
+        {tool_calls_improper_list, ImproperTail},
+        <<"message.tool_calls must be a proper array">>).
+
+malformed_response(Reason, Message) ->
+    {error, #api_error{
+        type = malformed_response,
+        message = Message,
+        metadata = #{reason => {malformed_response, Reason}}
+    }}.

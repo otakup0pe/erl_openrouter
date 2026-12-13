@@ -1,10 +1,12 @@
-name: Test
+---
+name: CI
 
-on:
+'on':
   push:
     branches: [mainline]
   pull_request:
     branches: [mainline]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,6 +16,7 @@ env:
 
 jobs:
   rebar3:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       sha256: ${{ steps.verify.outputs.sha256 }}
@@ -24,75 +27,63 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          curl -fsSL \
-            "https://github.com/erlang/rebar3/releases/download/${REBAR3_VERSION}/rebar3" \
-            -o rebar3
+          base_url=https://github.com/erlang/rebar3/releases/download
+          curl -fsSL "$base_url/$REBAR3_VERSION/rebar3" -o rebar3
           gh attestation verify rebar3 \
             --repo erlang/rebar3 \
-            --signer-workflow erlang/rebar3/.github/workflows/publish.yml \
+            --signer-workflow \
+            erlang/rebar3/.github/workflows/publish.yml \
             --deny-self-hosted-runners
           echo "sha256=$(sha256sum rebar3 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   test:
     needs: rebar3
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        # Digest-pinned per entry: a tag can be re-pushed, a digest cannot.
-        include:
-          - otp: '27.3.4.9'
-            digest: 'sha256:a8403c4e5ec42d6b48fe023ae1afd4e0fcfcb7272a559a6c5aa69d2f9d05ff12'
-    container:
-      image: erlang:${{ matrix.otp }}-slim@${{ matrix.digest }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Install build deps
-        run: apt-get update && apt-get install -y make git curl
-
-      - name: Install rebar3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # 4.4.0
+        with:
+          persist-credentials: false
+      - name: Check the Dockerfile rebar3 pin against the attested release
         env:
-          REBAR3_SHA256: ${{ needs.rebar3.outputs.sha256 }}
-        run: |
-          set -e
-          curl -fsSL \
-            "https://github.com/erlang/rebar3/releases/download/${REBAR3_VERSION}/rebar3" \
-            -o /usr/local/bin/rebar3
-          echo "${REBAR3_SHA256}  /usr/local/bin/rebar3" | sha256sum -c -
-          chmod +x /usr/local/bin/rebar3
-          rebar3 version
-
+          ATTESTED_REBAR3_SHA256: ${{ needs.rebar3.outputs.sha256 }}
+        run: make lint-rebar3-pin
       - name: Run tests
-        run: make test-local
+        run: make test-locked
 
   secrets:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # 4.4.0
         with:
           fetch-depth: 0
-
-      - name: Scan full history with Gitleaks
+      - name: Scan history and working tree with Gitleaks
         run: make lint-secrets
 
   maybe_bump:
     needs: [rebar3, test, secrets]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/mainline'
+    if: >-
+      ${{
+        github.event_name == 'push' &&
+        github.ref == 'refs/heads/mainline' &&
+        ! startsWith(github.event.head_commit.message, 'Version bumped to')
+      }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      release_tag: ${{ steps.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # 4.4.0
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Configure git
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-
       - name: Bump, tag and release
+        id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -101,8 +92,6 @@ jobs:
           before=$(avakas show . --flavor erlang)
           avakas bump . auto --branch=mainline --flavor erlang
           version=$(avakas show . --flavor erlang)
-          # An unchanged version means no release marker since the last
-          # release, so there is no new tag to publish against.
           if [ "$version" = "$before" ]; then
             echo "No release marker since $before, nothing to publish"
             exit 0
@@ -111,9 +100,92 @@ jobs:
             echo "Release $version already exists, nothing to publish"
             exit 0
           fi
-          # Empty notes on purpose: a human writes the release text. Avakas is
-          # slated to generate it from CHANGELOG.md later.
           gh release create "$version" \
             --title "$version" \
             --notes "" \
             --verify-tag
+          printf 'tag=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+  build_docs:
+    needs: maybe_bump
+    if: >-
+      ${{
+        !cancelled() &&
+        github.ref == 'refs/heads/mainline' &&
+        (github.event_name == 'workflow_dispatch' ||
+         (needs.maybe_bump.result == 'success' &&
+          needs.maybe_bump.outputs.release_tag != ''))
+      }}
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Select the release tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.maybe_bump.outputs.release_tag }}
+        run: |
+          tag="$RELEASE_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(gh release view --json tagName --jq .tagName)
+          fi
+          if [ -z "$tag" ]; then
+            echo "No published release tag found." >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # 4.4.0
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          persist-credentials: false
+      - name: Verify the release tag's rebar3 pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: env -u REBAR3_VERSION make lint-rebar3-attestation
+      - name: Build the API reference
+        run: |
+          make docs
+          test -s doc/index.html
+          test -s doc/api-reference.html
+      # upload-pages-artifact v4
+      - uses: >-
+          actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
+        with:
+          path: doc
+
+  publish_docs:
+    needs: build_docs
+    if: ${{ !cancelled() && needs.build_docs.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: github-pages
+      queue: max
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Confirm the artifact is still for the latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build_docs.outputs.release_tag }}
+        run: |
+          latest_tag=$(gh release view --json tagName --jq .tagName)
+          if [ "$latest_tag" = "$RELEASE_TAG" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            printf 'Release %s was superseded by %s.\n' \
+              "$RELEASE_TAG" "$latest_tag"
+          fi
+      - name: Publish the API reference
+        id: deployment
+        if: steps.latest.outputs.publish == 'true'
+        # deploy-pages v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e

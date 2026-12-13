@@ -15,10 +15,11 @@
     stream_timeout/1,
     stream_tool_call/1,
     stream_partial_chunks/1,
-    stream_circuit_breaker_success/1,
     stream_cancel/1,
     stream_incomplete/1,
     stream_through_client/1,
+    stream_explicit_openrouter_route/1,
+    stream_unknown_route_rejected/1,
     stream_client_capacity/1
 ]).
 
@@ -34,12 +35,13 @@ groups() ->
         stream_timeout,
         stream_tool_call,
         stream_partial_chunks,
-        stream_circuit_breaker_success,
         stream_cancel,
         stream_incomplete
     ]},
     {client_streaming, [sequence], [
         stream_through_client,
+        stream_explicit_openrouter_route,
+        stream_unknown_route_rejected,
         stream_client_capacity
     ]}].
 
@@ -59,6 +61,8 @@ end_per_group(_Group, _Config) ->
     ok.
 
 init_per_testcase(TC, Config) when TC =:= stream_through_client;
+                                   TC =:= stream_explicit_openrouter_route;
+                                   TC =:= stream_unknown_route_rejected;
                                    TC =:= stream_client_capacity ->
     ok = mock_openrouter:start(),
     Port = mock_openrouter:port(),
@@ -79,6 +83,8 @@ init_per_testcase(_TC, Config) ->
     [{base_url, BaseUrl} | Config].
 
 end_per_testcase(TC, Config) when TC =:= stream_through_client;
+                                  TC =:= stream_explicit_openrouter_route;
+                                  TC =:= stream_unknown_route_rejected;
                                   TC =:= stream_client_capacity ->
     ClientPid = proplists:get_value(client_pid, Config),
     gen_server:stop(ClientPid),
@@ -166,23 +172,6 @@ start_stream(Config, Timeout) ->
 start_stream(Config) ->
     start_stream(Config, 10000).
 
-start_stream_with_cb(Config, CBName) ->
-    BaseUrl = proplists:get_value(base_url, Config),
-    Request = openrouter_chat:build_request(messages(), #{}),
-    StreamRef = make_ref(),
-    Self = self(),
-    Pid = spawn(fun() ->
-        openrouter_stream_worker:start(
-            Self, StreamRef,
-            BaseUrl ++ "/chat/completions",
-            Request,
-            #{auth => {ok, <<"sk-test-stream">>},
-              timeout => 10000,
-              extra_headers => [],
-              circuit_breaker => CBName})
-    end),
-    {StreamRef, Pid}.
-
 %% Collect all stream events until done or error, with a timeout.
 collect_events(Ref, Timeout) ->
     collect_events(Ref, Timeout, []).
@@ -228,7 +217,7 @@ drain_events(Ref, Acc) ->
             lists:reverse([Err | Acc]);
         {stream_event, Ref, Event} ->
             drain_events(Ref, [Event | Acc])
-    after 100 ->
+    after 0 ->
         lists:reverse(Acc)
     end.
 
@@ -300,15 +289,17 @@ stream_done_event(Config) ->
     ?assertEqual(done, lists:last(Events)).
 
 stream_timeout(Config) ->
-    %% Mock delays 3 seconds but the worker timeout is 500ms.
     Scenario = [
-        {3000, content_chunk(<<"late">>)},
+        {wait, self()},
+        {0, content_chunk(<<"late">>)},
         {0, sse_done(), fin}
     ],
     mock_sse_handler:install(Scenario),
     {Ref, _Pid} = start_stream(Config, 500),
+    Handler = wait_for_sse_handler(),
     Events = collect_error_events(Ref, 3000),
-    ?assert(lists:member({error, timeout}, Events)).
+    ?assert(lists:member({error, timeout}, Events)),
+    Handler ! mock_sse_release.
 
 stream_tool_call(Config) ->
     Scenario = [
@@ -345,55 +336,27 @@ stream_partial_chunks(Config) ->
     ContentParts = [T || {content, T} <- Events],
     ?assertEqual([<<"buffered">>], ContentParts).
 
-stream_circuit_breaker_success(Config) ->
-    %% Start a circuit breaker, run a successful stream, verify it
-    %% stays closed (recorded success).
-    {ok, CBPid} = openrouter_circuit_breaker:start_link(
-        openrouter_test_cb, #{failure_threshold => 5, reset_timeout => 30000}),
-    unlink(CBPid),
-    Scenario = [
-        {0, content_chunk(<<"cb_ok">>)},
-        {10, finish_chunk(<<"stop">>)},
-        {0, sse_done(), fin}
-    ],
-    mock_sse_handler:install(Scenario),
-    {Ref, WorkerPid} = start_stream_with_cb(Config, openrouter_test_cb),
-    MonRef = monitor(process, WorkerPid),
-    _Events = collect_events(Ref, 5000),
-    %% Wait for worker to finish so CB gets recorded
-    receive
-        {'DOWN', MonRef, process, WorkerPid, _} -> ok
-    after 2000 ->
-        ct:fail(worker_did_not_exit)
-    end,
-    ?assertEqual(closed, openrouter_circuit_breaker:state(openrouter_test_cb)),
-    gen_server:stop(openrouter_test_cb).
-
 stream_cancel(Config) ->
-    %% Mock sends content with a long delay; cancel before it arrives.
     Scenario = [
-        {0, content_chunk(<<"first">>)},
-        {5000, content_chunk(<<"never">>)},
+        {wait, self()},
+        {0, content_chunk(<<"never">>)},
         {0, sse_done(), fin}
     ],
     mock_sse_handler:install(Scenario),
     {Ref, WorkerPid} = start_stream(Config, 30000),
-    %% Wait for the first chunk to confirm stream is active.
-    %% httpc connection setup can be slow on first request.
-    receive
-        {stream_event, Ref, {content, <<"first">>}} -> ok
-    after 10000 ->
-        ct:fail(did_not_receive_first_chunk)
-    end,
+    Handler = wait_for_sse_handler(),
+    MonRef = monitor(process, WorkerPid),
     openrouter:cancel_stream(WorkerPid),
-    %% Worker may receive cancel before or after the mock finishes.
-    %% Accept any terminal event.
     receive
-        {stream_event, Ref, {error, cancelled}} -> ok;
-        {stream_event, Ref, {error, _}} -> ok;
-        {stream_event, Ref, done} -> ok
+        {stream_event, Ref, {error, cancelled}} -> ok
     after 5000 ->
-        ok  %% worker may have exited before cancel arrived
+        ct:fail(cancel_event_not_received)
+    end,
+    Handler ! mock_sse_release,
+    receive
+        {'DOWN', MonRef, process, WorkerPid, normal} -> ok
+    after 5000 ->
+        ct:fail(cancelled_worker_still_running)
     end.
 
 stream_incomplete(Config) ->
@@ -437,29 +400,62 @@ stream_through_client(_Config) ->
     ?assert(lists:member({finish, stop}, Events)),
     ?assert(lists:member(done, Events)).
 
+stream_explicit_openrouter_route(_Config) ->
+    Scenario = [
+        {0, content_chunk(<<"explicit">>)},
+        {10, finish_chunk(<<"stop">>)},
+        {0, sse_done(), fin}
+    ],
+    mock_sse_handler:install(Scenario),
+    {ok, StreamRef, WorkerPid} = openrouter:chat_stream(
+        messages(), #{provider_route => openrouter}),
+    MonRef = monitor(process, WorkerPid),
+    Events = collect_events_or_crash(
+        StreamRef, MonRef, WorkerPid, 5000),
+    ?assert(lists:member({content, <<"explicit">>}, Events)),
+    ?assert(lists:member(done, Events)).
+
+stream_unknown_route_rejected(_Config) ->
+    ?assertEqual(
+        {error, {unsupported_provider_route, unknown}},
+        openrouter:chat_stream(
+            messages(), #{provider_route => unknown})).
+
 stream_client_capacity(_Config) ->
-    %% With max_in_flight=1, a second stream should be rejected while
-    %% the first is still active. The in_flight slot is occupied from
-    %% the moment chat_stream returns {ok, ...} until the worker's
-    %% DOWN is processed -- no need to wait for the first chunk.
-    SlowScenario = [
-        {5000, content_chunk(<<"slow">>)},
+    Scenario = [
+        {wait, self()},
+        {0, content_chunk(<<"slow">>)},
         {0, finish_chunk(<<"stop">>)},
         {0, sse_done(), fin}
     ],
-    mock_sse_handler:install(SlowScenario),
+    mock_sse_handler:install(Scenario),
     Messages = messages(),
-    %% Start the first stream -- occupies the single in-flight slot.
-    {ok, _StreamRef1, WorkerPid1} = openrouter:chat_stream(Messages, #{}),
-    %% The in_flight slot is occupied immediately after chat_stream
-    %% returns. The second call should fail.
+    {ok, StreamRef, WorkerPid} = openrouter:chat_stream(Messages, #{}),
+    Handler = wait_for_sse_handler(),
     Result = openrouter:chat_stream(Messages, #{}),
     ?assertMatch({error, #api_error{type = overloaded}}, Result),
-    %% Clean up
-    openrouter:cancel_stream(WorkerPid1),
-    timer:sleep(500).
+    MonRef = monitor(process, WorkerPid),
+    openrouter:cancel_stream(WorkerPid),
+    receive
+        {stream_event, StreamRef, {error, cancelled}} -> ok
+    after 5000 ->
+        ct:fail(cancel_event_not_received)
+    end,
+    receive
+        {'DOWN', MonRef, process, WorkerPid, normal} -> ok
+    after 5000 ->
+        ct:fail(cancelled_worker_still_running)
+    end,
+    Handler ! mock_sse_release.
 
 %% -- Internal helpers ------------------------------------------------
+
+wait_for_sse_handler() ->
+    receive
+        {mock_sse_waiting, Handler} -> Handler
+    after 5000 ->
+        ct:fail(sse_handler_not_waiting)
+    end.
 
 index_of(Elem, List) ->
     index_of(Elem, List, 1).

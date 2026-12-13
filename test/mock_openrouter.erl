@@ -6,8 +6,9 @@
 
 -export([start/0, start/1, stop/0, port/0]).
 -export([set_response/1, set_response/2, set_handler/1]).
--export([set_delay/1]).
--export([last_request/0, request_count/0, reset/0]).
+-export([hold_requests/1, release_requests/1]).
+-export([last_request/0, request_count/0, reset/0,
+         default_success_response/0]).
 
 %% Cowboy handler callbacks
 -export([init/2]).
@@ -28,10 +29,11 @@ start(_Opts) ->
     ets:insert(?MOCK_TAB, {handler, undefined}),
     ets:insert(?MOCK_TAB, {last_request, undefined}),
     ets:insert(?MOCK_TAB, {request_count, 0}),
-    ets:insert(?MOCK_TAB, {delay_ms, 0}),
+    ets:insert(?MOCK_TAB, {request_observer, undefined}),
     Dispatch = cowboy_router:compile([
         {'_', [
             {"/api/v1/chat/completions", ?MODULE, chat_completions},
+            {"/api/v1/messages", ?MODULE, chat_completions},
             {"/api/v1/models", ?MODULE, models},
             {"/api/v1/auth/key", ?MODULE, auth_key},
             {"/api/v1/credits", ?MODULE, credits},
@@ -62,8 +64,12 @@ set_response(Endpoint, Response) ->
 set_handler(Fun) ->
     ets:insert(?MOCK_TAB, {handler, Fun}).
 
-set_delay(Ms) when is_integer(Ms), Ms >= 0 ->
-    ets:insert(?MOCK_TAB, {delay_ms, Ms}).
+hold_requests(Observer) when is_pid(Observer) ->
+    ets:insert(?MOCK_TAB, {request_observer, Observer}).
+
+release_requests(Handlers) when is_list(Handlers) ->
+    [Handler ! mock_openrouter_release || Handler <- Handlers],
+    ok.
 
 last_request() ->
     [{_, Req}] = ets:lookup(?MOCK_TAB, last_request),
@@ -83,7 +89,7 @@ reset() ->
     ets:insert(?MOCK_TAB, {handler, undefined}),
     ets:insert(?MOCK_TAB, {last_request, undefined}),
     ets:insert(?MOCK_TAB, {request_count, 0}),
-    ets:insert(?MOCK_TAB, {delay_ms, 0}).
+    ets:insert(?MOCK_TAB, {request_observer, undefined}).
 
 %% Cowboy handler
 
@@ -97,10 +103,7 @@ init(Req0, Endpoint) ->
         body => ReqBody,
         headers => Headers
     }),
-    case get_delay() of
-        0 -> ok;
-        Ms -> timer:sleep(Ms)
-    end,
+    wait_for_release(),
     case get_handler() of
         undefined ->
             Response = get_response(Endpoint),
@@ -128,11 +131,17 @@ get_handler() ->
     [{_, Handler}] = ets:lookup(?MOCK_TAB, handler),
     Handler.
 
-get_delay() ->
-    case ets:lookup(?MOCK_TAB, delay_ms) of
-        [{_, Ms}] -> Ms;
-        [] -> 0
+wait_for_release() ->
+    case ets:lookup(?MOCK_TAB, request_observer) of
+        [{_, Observer}] when is_pid(Observer) ->
+            Observer ! {mock_openrouter_waiting, self()},
+            receive
+                mock_openrouter_release -> ok
+            end;
+        _ ->
+            ok
     end.
+
 
 get_response(Endpoint) ->
     case ets:lookup(?MOCK_TAB, {response, Endpoint}) of

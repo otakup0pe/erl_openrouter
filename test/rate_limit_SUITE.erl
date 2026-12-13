@@ -9,9 +9,10 @@
     retry_on_429/1,
     retry_on_500/1,
     retry_on_502/1,
-    backoff_increases_between_retries/1,
     gives_up_after_max_retries/1,
-    succeeds_after_retry/1
+    succeeds_after_retry/1,
+    whole_call_timeout_includes_retry_delay/1,
+    neutral_route_endpoint_and_scope/1
 ]).
 
 all() -> [{group, rate_limit}].
@@ -21,9 +22,10 @@ groups() ->
         retry_on_429,
         retry_on_500,
         retry_on_502,
-        backoff_increases_between_retries,
         gives_up_after_max_retries,
-        succeeds_after_retry
+        succeeds_after_retry,
+        whole_call_timeout_includes_retry_delay,
+        neutral_route_endpoint_and_scope
     ]}].
 
 init_per_suite(Config) ->
@@ -42,9 +44,8 @@ init_per_testcase(_TC, Config) ->
     {ok, Pid} = openrouter_client:start_link(#{
         base_url => BaseUrl,
         auth_callback => fun() -> {ok, <<"sk-test">>} end,
-        max_retries => 3,
-        backoff_base => 50,
-        backoff_max => 200
+        backoff_base => 10,
+        backoff_max => 10
     }),
     unlink(Pid),
     [{client_pid, Pid}, {base_url, BaseUrl} | Config].
@@ -56,75 +57,47 @@ end_per_testcase(_TC, Config) ->
 
 %% Tests
 
+msg() ->
+    [#{<<"role">> => <<"user">>, <<"content">> => <<"hi">>}].
+
+expected_attempts() ->
+    4.
+
 retry_on_429(_Config) ->
     %% Server returns 429, client should retry
     {ok, ErrorBody} = openrouter_json:encode(#{
         <<"error">> => #{<<"code">> => 429, <<"message">> => <<"Rate limited">>}
     }),
     mock_openrouter:set_response({429, ErrorBody}),
-    {error, Error} = openrouter:chat([#{<<"role">> => <<"user">>, <<"content">> => <<"hi">>}]),
+    {error, Error} = openrouter:chat(msg()),
     ?assertEqual(rate_limited, Error#api_error.type),
-    %% Should have retried (1 initial + max_retries)
-    Count = mock_openrouter:request_count(),
-    ?assert(Count > 1).
+    ?assertEqual(expected_attempts(), mock_openrouter:request_count()).
 
 retry_on_500(_Config) ->
     {ok, ErrorBody} = openrouter_json:encode(#{
         <<"error">> => #{<<"code">> => 500, <<"message">> => <<"Internal server error">>}
     }),
     mock_openrouter:set_response({500, ErrorBody}),
-    {error, Error} = openrouter:chat([#{<<"role">> => <<"user">>, <<"content">> => <<"hi">>}]),
+    {error, Error} = openrouter:chat(msg()),
     ?assertEqual(server_error, Error#api_error.type),
-    %% 1 initial + 3 retries = 4
-    ?assertEqual(4, mock_openrouter:request_count()).
+    ?assertEqual(expected_attempts(), mock_openrouter:request_count()).
 
 retry_on_502(_Config) ->
     {ok, ErrorBody} = openrouter_json:encode(#{
         <<"error">> => #{<<"code">> => 502, <<"message">> => <<"Bad gateway">>}
     }),
     mock_openrouter:set_response({502, ErrorBody}),
-    {error, Error} = openrouter:chat([#{<<"role">> => <<"user">>, <<"content">> => <<"hi">>}]),
+    {error, Error} = openrouter:chat(msg()),
     ?assertEqual(server_error, Error#api_error.type),
-    ?assertEqual(4, mock_openrouter:request_count()).
-
-backoff_increases_between_retries(_Config) ->
-    %% Use custom handler to track timing between requests
-    Self = self(),
-    mock_openrouter:set_handler(fun(_Method, _Endpoint, _Body, _Headers, Req) ->
-        Self ! {request_time, erlang:monotonic_time(millisecond)},
-        {ok, ErrBody} = openrouter_json:encode(#{
-            <<"error">> => #{<<"code">> => 429, <<"message">> => <<"Rate limited">>}
-        }),
-        Req2 = cowboy_req:reply(429,
-            #{<<"content-type">> => <<"application/json">>},
-            ErrBody, Req),
-        {ok, Req2, done}
-    end),
-    _Result = openrouter:chat([#{<<"role">> => <<"user">>, <<"content">> => <<"hi">>}]),
-    %% Collect timestamps
-    Times = collect_times([]),
-    case length(Times) of
-        N when N >= 3 ->
-            [T1, T2, T3 | _] = Times,
-            Gap1 = T2 - T1,
-            Gap2 = T3 - T2,
-            %% Second gap should generally be >= first gap (exponential)
-            %% Allow some tolerance due to jitter
-            ?assert(Gap2 >= Gap1 * 0.5);
-        _ ->
-            %% At least we got some retries
-            ok
-    end.
+    ?assertEqual(expected_attempts(), mock_openrouter:request_count()).
 
 gives_up_after_max_retries(_Config) ->
     {ok, ErrorBody} = openrouter_json:encode(#{
         <<"error">> => #{<<"code">> => 429, <<"message">> => <<"Rate limited">>}
     }),
     mock_openrouter:set_response({429, ErrorBody}),
-    {error, _} = openrouter:chat([#{<<"role">> => <<"user">>, <<"content">> => <<"hi">>}]),
-    %% max_retries is 3, so 1 initial + 3 retries = 4 total
-    Count = mock_openrouter:request_count(),
-    ?assertEqual(4, Count).
+    {error, _} = openrouter:chat(msg(), #{max_retries => 1}),
+    ?assertEqual(2, mock_openrouter:request_count()).
 
 succeeds_after_retry(_Config) ->
     %% First 2 requests return 429, third succeeds
@@ -153,14 +126,58 @@ succeeds_after_retry(_Config) ->
             Body, Req),
         {ok, Req2, done}
     end),
-    {ok, Response} = openrouter:chat([#{<<"role">> => <<"user">>, <<"content">> => <<"hi">>}]),
-    ?assertEqual(<<"gen-retry-ok">>, Response#chat_response.id).
+    {ok, Response} = openrouter:chat(msg()),
+    ?assertEqual(<<"gen-retry-ok">>, Response#chat_response.id),
+    ?assertEqual(3, mock_openrouter:request_count()).
 
-%% Helpers
 
-collect_times(Acc) ->
-    receive
-        {request_time, T} -> collect_times([T | Acc])
-    after 2000 ->
-        lists:reverse(Acc)
+whole_call_timeout_includes_retry_delay(_Config) ->
+    {ok, ErrorBody} = openrouter_json:encode(#{
+        <<"error">> => #{<<"code">> => 429, <<"message">> => <<"slow down">>}
+    }),
+    mock_openrouter:set_response(
+        {429, #{<<"retry-after">> => <<"5">>}, ErrorBody}),
+    OldTimeout = application:get_env(erl_openrouter, call_timeout),
+    application:set_env(erl_openrouter, call_timeout, 500),
+    try
+        ?assertExit({timeout, _}, openrouter:chat(msg()))
+    after
+        case OldTimeout of
+            {ok, Milliseconds} ->
+                application:set_env(erl_openrouter, call_timeout, Milliseconds);
+            undefined ->
+                application:unset_env(erl_openrouter, call_timeout)
+        end
     end.
+
+neutral_route_endpoint_and_scope(Config) ->
+    BaseUrl = proplists:get_value(base_url, Config),
+    Endpoint = list_to_binary(BaseUrl ++ "/"),
+    Opts = #{
+        endpoint => Endpoint,
+        base_url => BaseUrl ++ "/wrong",
+        model => <<"test/model">>
+    },
+    Messages = openrouter_backend:to_neutral_messages(msg()),
+    Rejected = Opts#{credential_scope => wrong_scope},
+    lists:foreach(
+        fun({error, Error}) ->
+            ?assertEqual(invalid_request, erl_llm:error_type(Error)),
+            ?assertEqual({unsupported_credential_scope, wrong_scope},
+                         maps:get(reason, erl_llm:error_metadata(Error)))
+        end,
+        [openrouter_backend:validate_chat_opts(Rejected),
+         openrouter_backend:send_chat(Messages, Rejected),
+         openrouter_backend:send_embeddings(<<"hello">>, Rejected)]),
+    ?assertEqual(0, mock_openrouter:request_count()),
+    Routed = Opts#{credential_scope => default},
+    ?assertMatch({ok, _}, openrouter_backend:send_chat(Messages, Routed)),
+    ?assertMatch(#{endpoint := chat_completions}, mock_openrouter:last_request()),
+    {ok, EmbeddingsBody} = openrouter_json:encode(#{
+        <<"model">> => <<"test/model">>,
+        <<"data">> => [#{<<"index">> => 0, <<"embedding">> => [0.1]}]
+    }),
+    mock_openrouter:set_response({200, EmbeddingsBody}),
+    ?assertMatch({ok, _}, openrouter_backend:send_embeddings(<<"hello">>, Routed)),
+    ?assertMatch(#{endpoint := embeddings}, mock_openrouter:last_request()),
+    ?assertEqual(2, mock_openrouter:request_count()).

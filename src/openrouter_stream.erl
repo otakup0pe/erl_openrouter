@@ -2,7 +2,7 @@
 %% @private
 %% Internal SSE parser used by {@link openrouter_stream_worker}.
 
-%% @doc Incremental SSE parser for streaming chat completions.
+%% Incremental SSE parser for streaming chat completions.
 %%
 %% Used internally by the stream worker. Feed raw SSE chunks via
 %% {@link feed/2} and receive a list of typed events

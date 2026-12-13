@@ -2,7 +2,8 @@
 %% @private
 %% Internal module -- use {@link openrouter} for the public API.
 
--export([get/3, get/4, post/4, post/5, post_stream/5]).
+-export([get/3, get/4, post/4, post/5, post_headers/4,
+         post_stream/5, post_stream_headers/4]).
 -export([headers/1, headers/2]).
 -export([parse_retry_after/1]).
 -export([find_request_id/1]).
@@ -40,7 +41,13 @@ post(Url, Body, Auth, Timeout) ->
            ExtraHeaders :: extra_headers()) ->
     {ok, integer(), resp_headers(), binary()} | {error, term()}.
 post(Url, Body, Auth, Timeout, ExtraHeaders) ->
-    Headers = headers(Auth, ExtraHeaders),
+    post_headers(Url, Body, headers(Auth, ExtraHeaders), Timeout).
+
+-spec post_headers(Url :: string(), Body :: binary(),
+                   Headers :: [{string(), string()}],
+                   Timeout :: pos_integer()) ->
+    {ok, integer(), resp_headers(), binary()} | {error, term()}.
+post_headers(Url, Body, Headers, Timeout) ->
     ContentType = "application/json",
     Request = {Url, Headers, ContentType, Body},
     case httpc:request(post, Request, [{timeout, Timeout}], [{body_format, binary}]) of
@@ -50,13 +57,21 @@ post(Url, Body, Auth, Timeout, ExtraHeaders) ->
             {error, Reason}
     end.
 
--spec post_stream(Url :: string(), Body :: binary(), Auth :: term(),
-                  Timeout :: pos_integer(), ExtraHeaders :: extra_headers()) ->
+-spec post_stream(Url :: [byte()], Body :: binary(), Auth :: term(),
+                  Timeout :: pos_integer(),
+                  ExtraHeaders :: [{string(), string()}]) ->
     {ok, reference()} | {error, term()}.
 post_stream(Url, Body, Auth, Timeout, ExtraHeaders) ->
-    H = headers(Auth, ExtraHeaders),
+    post_stream_headers(
+        Url, Body, headers(Auth, ExtraHeaders), Timeout).
+
+-spec post_stream_headers(Url :: string(), Body :: binary(),
+                          Headers :: [{string(), string()}],
+                          Timeout :: pos_integer()) ->
+    {ok, reference()} | {error, term()}.
+post_stream_headers(Url, Body, Headers, Timeout) ->
     ContentType = "application/json",
-    Request = {Url, H, ContentType, Body},
+    Request = {Url, Headers, ContentType, Body},
     case httpc:request(post, Request, [{timeout, Timeout}],
                        [{sync, false}, {stream, self}]) of
         {ok, RequestId} -> {ok, RequestId};
