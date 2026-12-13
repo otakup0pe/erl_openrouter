@@ -53,7 +53,9 @@ ToolResult = openrouter_tools:encode_tool_result_message(
 
 ## Error Handling
 
-All errors return `{error, #api_error{}}` with a `type` atom and `metadata` map. Local rejections (rate limiter, circuit breaker, missing auth) carry `source => local` in metadata; server errors carry `source => remote`.
+All native API errors return `{error, #api_error{}}` with a `type` atom and
+`metadata` map. Local failures such as missing auth or exhausted in-flight
+capacity carry `source => local`; upstream errors carry `source => remote`.
 
 ```erlang
 case openrouter:chat(Messages, Opts) of
@@ -61,12 +63,8 @@ case openrouter:chat(Messages, Opts) of
         handle_response(Resp);
     {error, #api_error{type = auth_error}} ->
         io:format("Bad API key~n");
-    {error, #api_error{type = rate_limited, metadata = #{source := local}}} ->
-        io:format("Local rate limiter exhausted~n");
     {error, #api_error{type = rate_limited, metadata = #{source := remote}}} ->
         io:format("OpenRouter rate limit hit~n");
-    {error, #api_error{type = circuit_open}} ->
-        io:format("Circuit breaker open -- upstream unhealthy~n");
     {error, #api_error{type = overloaded}} ->
         io:format("Too many in-flight requests~n");
     {error, #api_error{type = timeout}} ->
@@ -95,39 +93,14 @@ The `Stats` map includes:
 
 The `provider_responses` field is especially useful for diagnosing timeouts -- it shows whether the delay was at the model, provider, or routing level.
 
-## Telemetry
+## Telemetry and external orchestration
 
-If the optional `telemetry` dependency is included, erl_openrouter emits events on every request and resilience action. Attach handlers in your application to route to your preferred backend.
-
-### Events
-
-| Event | Measurements | Metadata |
-|-------|-------------|----------|
-| `[erl_openrouter, request, start]` | `system_time` | `model`, `operation` |
-| `[erl_openrouter, request, stop]` | `duration` | `model`, `operation`, `status`, `error_type`, `status_code`, `tokens_prompt`, `tokens_completion` |
-| `[erl_openrouter, request, exception]` | `duration` | `kind`, `reason`, `stacktrace`, `model`, `operation` |
-| `[erl_openrouter, rate_limiter, rejected]` | `#{}` | `#{}` |
-| `[erl_openrouter, circuit_breaker, state_change]` | `#{}` | `from`, `to` |
-
-Start/stop/exception events are emitted via `telemetry:span/3`. Error metadata fields (`error_type`, `status_code`, token counts) are only present when applicable.
-
-The `operation` metadata defaults to `chat` for chat requests and `embeddings` for embedding requests. Callers can override this by passing `operation => my_op` in the opts map to `openrouter:chat/2`, allowing per-call telemetry classification.
-
-### Example Handler
-
-```erlang
-telemetry:attach(
-    <<"my-openrouter-handler">>,
-    [erl_openrouter, request, stop],
-    fun(_Event, #{duration := Duration}, #{model := Model, status := Status}, _Config) ->
-        Ms = erlang:convert_time_unit(Duration, native, millisecond),
-        logger:info("openrouter ~s ~s ~pms", [Model, Status, Ms])
-    end,
-    #{}
-).
-```
-
-When `telemetry` is not in your dependency tree, all event emission is a no-op with zero overhead.
+The standalone provider app does not emit route, limiter, breaker, or retry
+telemetry. Applications that need those concerns can register
+`openrouter_backend` with an external orchestrator such as
+[lachesis](https://github.com/otakup0pe/lachesis) and call that
+orchestrator's API. Its events and configuration belong to that dependency;
+using `openrouter:chat/2` directly does not start or consult Lachesis.
 
 ## Configuration Reference
 
@@ -139,9 +112,9 @@ All settings are optional application env keys under `erl_openrouter`.
 | `timeout` | `30000` | HTTP request timeout (ms) |
 | `api_key` | `undefined` | API key (binary or string). Falls back to `OPENROUTER_API_KEY` env var |
 | `max_in_flight` | `50` | Maximum concurrent in-flight requests |
-| `call_timeout` | `90000` | gen_server call timeout (ms) |
-| `rate_limiter_opts` | `#{max_tokens => 60, refill_interval => 60000}` | Token bucket config |
-| `circuit_breaker_opts` | `#{failure_threshold => 5, reset_timeout => 30000}` | Circuit breaker config |
+| `call_timeout` | `90000` | Whole-call timeout including retries (ms) |
+| `embedding_model` | `undefined` | Model used by `openrouter:embeddings/1`. With no value set, that function returns a `config_error` -- pass `model` in the opts map to `openrouter:embeddings/2` instead |
+| `client_opts` | `#{}` | Options handed straight to the client process at startup (see below) |
 
 Set via `sys.config`:
 
@@ -155,6 +128,82 @@ Set via `sys.config`:
 ].
 ```
 
+### Client options
+
+`client_opts` is the map the supervisor passes to the client process
+when it starts. `base_url`, `timeout` and `max_in_flight` in that map
+take precedence over their application settings. Additional client options:
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `max_retries` | `3` | Retries after the first attempt for native request/response calls. Chat can override it per request. Streams make one attempt. |
+| `backoff_base` | `1000` | First backoff delay (ms); doubles per attempt, with jitter |
+| `backoff_max` | `30000` | Ceiling on the backoff delay (ms) |
+| `extra_headers` | `[]` | Extra HTTP headers added to every request |
+| `auth_callback` | `undefined` | Zero-arity function returning the API key. Takes precedence over `api_key` and the environment variable |
+
+```erlang
+[
+    {erl_openrouter, [
+        {client_opts, #{max_retries => 1, backoff_max => 5000}}
+    ]}
+].
+```
+
+For native retries, a `Retry-After` header wins when it is
+longer than the computed backoff.
+
+### External admission and resilience
+
+`erl_openrouter` does not own a token bucket or circuit breaker. Standalone
+chat and other native request/response calls use
+the client options above. For route-scoped admission, rate limiting, circuit
+breaking, and telemetry, configure an external orchestrator such as Lachesis
+and register `openrouter_backend` there. Keep that configuration in the
+consumer application; it is not an `erl_openrouter` application env surface.
+
 ## Streaming
 
-SSE stream parsing is implemented (`openrouter_stream` module) but the HTTP transport is not yet wired. Streaming support is Coming Soon, and attempting tou se it will return a clear error.
+`openrouter:chat_stream/2` returns `{ok, StreamRef, WorkerPid}` as soon
+as the request is accepted and delivers the response to the calling
+process as `{stream_event, StreamRef, Event}` messages:
+
+```erlang
+{ok, Ref, Worker} = openrouter:chat_stream([
+    #{<<"role">> => <<"user">>, <<"content">> => <<"Count to three">>}
+], #{model => <<"openai/gpt-4o">>}),
+
+collect(Ref, Worker).
+
+collect(Ref, Worker) ->
+    receive
+        {stream_event, Ref, {content, Text}} ->
+            io:put_chars(Text),
+            collect(Ref, Worker);
+        {stream_event, Ref, {finish, _Reason}} ->
+            collect(Ref, Worker);
+        {stream_event, Ref, done} ->
+            ok;
+        {stream_event, Ref, {error, Reason}} ->
+            {error, Reason}
+    end.
+```
+
+The events are:
+
+* `{content, Text}` -- a chunk of the reply
+* `{tool_call_delta, Index}` -- a tool call is being assembled
+* `{finish, Reason}` -- the model stopped, with `stop`, `length` or `tool_calls`
+* `done` -- the server sent its end-of-stream sentinel
+* `{error, Reason}` -- the stream failed; no further events follow
+
+A stream is terminated by `done` or by `{error, Reason}`, so a receive
+loop that stops on either of those will stop.
+
+`openrouter:cancel_stream(WorkerPid)` stops a stream early. The worker
+cancels the underlying HTTP request and delivers
+`{stream_event, StreamRef, {error, cancelled}}`.
+
+A stream is one upstream attempt. It uses the client's in-flight capacity
+accounting but no local rate limiter or circuit breaker, and it is never
+retried once delivery begins.

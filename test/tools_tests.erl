@@ -64,8 +64,11 @@ encode_tool_choice_passthrough_test() ->
     Map = #{<<"type">> => <<"function">>},
     ?assertEqual(Map, openrouter_tools:encode_tool_choice(Map)).
 
+%% A named reason, not badarg: the client's catch sites match on the
+%% reason kind, and catching badarg there would swallow every genuine
+%% badarg raised anywhere under request building.
 encode_tool_choice_bad_atom_raises_test() ->
-    ?assertError({badarg, {tool_choice, required}},
+    ?assertError({invalid_tool_choice, required},
                  openrouter_tools:encode_tool_choice(required)).
 
 decode_tool_call_test() ->

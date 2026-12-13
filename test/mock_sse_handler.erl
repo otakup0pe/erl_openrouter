@@ -1,10 +1,9 @@
 -module(mock_sse_handler).
 %% Mock SSE handler for streaming CT tests.
 %%
-%% Provides configurable SSE response scenarios via ETS. Each scenario
-%% is a list of {delay_ms, iodata()} tuples describing what to send
-%% and when. The handler validates that the request body contains
-%% "stream": true before streaming.
+%% Provides configurable SSE response scenarios via ETS. A scenario can
+%% delay a chunk or wait for an explicit release from the test process.
+%% The handler validates that the request body contains "stream": true.
 
 -export([install/1, install/2]).
 
@@ -51,6 +50,11 @@ validate_stream_flag(ReqBody) ->
 
 send_chunks([], _Req) ->
     ok;
+send_chunks([{wait, Observer} | Rest], Req) when is_pid(Observer) ->
+    Observer ! {mock_sse_waiting, self()},
+    receive
+        mock_sse_release -> send_chunks(Rest, Req)
+    end;
 send_chunks([{DelayMs, Chunk} | Rest], Req) ->
     case DelayMs > 0 of
         true -> timer:sleep(DelayMs);

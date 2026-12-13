@@ -1,13 +1,5 @@
 -module(async_worker_SUITE).
 
-%% Validates the async worker model in openrouter_client. Prior to
-%% this suite, openrouter_client ran all HTTP calls synchronously
-%% inside its handle_call, which serialized all OpenRouter traffic
-%% through a single gen_server. The current implementation spawns
-%% monitored workers per request so concurrent calls actually run
-%% in parallel.
-%%
-
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
 -include("openrouter.hrl").
@@ -49,7 +41,7 @@ init_per_testcase(_TC, Config) ->
     {ok, Pid} = openrouter_client:start_link(#{
         base_url => BaseUrl,
         auth_callback => fun() -> {ok, <<"sk-test-key">>} end,
-        max_retries => 0  %% disable retry for deterministic timing
+        max_retries => 0
     }),
     unlink(Pid),
     [{client_pid, Pid}, {base_url, BaseUrl} | Config].
@@ -65,31 +57,15 @@ end_per_testcase(_TC, Config) ->
 %%--------------------------------------------------------------------
 
 concurrent_chat_calls_run_in_parallel(_Config) ->
-    mock_openrouter:set_delay(500),
+    mock_openrouter:hold_requests(self()),
     Messages = [#{<<"role">> => <<"user">>, <<"content">> => <<"Hello">>}],
-    Self = self(),
     N = 3,
-    T0 = erlang:monotonic_time(millisecond),
-    lists:foreach(fun(I) ->
-        spawn_link(fun() ->
-            Result = openrouter:chat(Messages),
-            Self ! {done, I, Result}
-        end)
-    end, lists:seq(1, N)),
+    spawn_calls(N, Messages),
+    Handlers = collect_waiting_handlers(N, []),
+    ?assertEqual(N, mock_openrouter:request_count()),
+    ok = mock_openrouter:release_requests(Handlers),
     Results = collect_results(N, []),
-    T1 = erlang:monotonic_time(millisecond),
-    Elapsed = T1 - T0,
-    ?assertEqual(N, length(Results)),
-    [?assertMatch({ok, #chat_response{}}, R) || R <- Results],
-    %% Elapsed time should be closer to the single-call delay than
-    %% to N * delay. With 500ms mock delay:
-    %%   serialized = ~1500ms
-    %%   parallel   = ~500ms
-    %% Assert below the midpoint (~1000ms) with headroom.
-    ?assert(Elapsed < 1200,
-            lists:flatten(io_lib:format(
-              "Expected parallel execution (< 1200ms), got ~pms",
-              [Elapsed]))).
+    [?assertMatch({ok, #chat_response{}}, R) || R <- Results].
 
 error_response_propagates_and_client_survives(_Config) ->
     mock_openrouter:set_response(
@@ -104,49 +80,46 @@ error_response_propagates_and_client_survives(_Config) ->
     ok.
 
 gen_server_stays_responsive_during_long_call(_Config) ->
-    mock_openrouter:set_delay(800),
+    mock_openrouter:hold_requests(self()),
     Messages = [#{<<"role">> => <<"user">>, <<"content">> => <<"Slow">>}],
-    Self = self(),
-    spawn_link(fun() ->
-        Result = openrouter:chat(Messages),
-        Self ! {slow_done, Result}
-    end),
-    timer:sleep(100),
-    T0 = erlang:monotonic_time(millisecond),
-    {ok, _} = openrouter:chat(Messages),
-    T1 = erlang:monotonic_time(millisecond),
-    Elapsed = T1 - T0,
-    ?assert(Elapsed < 1100,
-            lists:flatten(io_lib:format(
-              "Second call should overlap with first (<1100ms), got ~pms",
-              [Elapsed]))),
-    receive
-        {slow_done, {ok, _}} -> ok
-    after 3000 -> ct:fail(slow_call_never_completed)
-    end.
+    spawn_calls(1, Messages),
+    [FirstHandler] = collect_waiting_handlers(1, []),
+    spawn_calls(1, Messages),
+    [SecondHandler] = collect_waiting_handlers(1, []),
+    ?assertNotEqual(FirstHandler, SecondHandler),
+    ok = mock_openrouter:release_requests([FirstHandler, SecondHandler]),
+    Results = collect_results(2, []),
+    [?assertMatch({ok, #chat_response{}}, R) || R <- Results].
 
 many_concurrent_calls_all_complete(_Config) ->
-    mock_openrouter:set_delay(200),
+    mock_openrouter:hold_requests(self()),
     Messages = [#{<<"role">> => <<"user">>, <<"content">> => <<"Hi">>}],
-    Self = self(),
     N = 10,
-    T0 = erlang:monotonic_time(millisecond),
+    spawn_calls(N, Messages),
+    Handlers = collect_waiting_handlers(N, []),
+    ?assertEqual(N, mock_openrouter:request_count()),
+    ok = mock_openrouter:release_requests(Handlers),
+    Results = collect_results(N, []),
+    [?assertMatch({ok, #chat_response{}}, R) || R <- Results].
+
+spawn_calls(N, Messages) ->
+    Self = self(),
     lists:foreach(fun(I) ->
         spawn_link(fun() ->
             Result = openrouter:chat(Messages),
             Self ! {done, I, Result}
         end)
-    end, lists:seq(1, N)),
-    Results = collect_results(N, []),
-    T1 = erlang:monotonic_time(millisecond),
-    Elapsed = T1 - T0,
-    ?assertEqual(N, length(Results)),
-    [?assertMatch({ok, #chat_response{}}, R) || R <- Results],
-    ?assert(Elapsed < 1000,
-            lists:flatten(io_lib:format(
-              "Expected parallel execution of 10 calls (<1000ms), "
-              "got ~pms",
-              [Elapsed]))).
+    end, lists:seq(1, N)).
+
+collect_waiting_handlers(0, Acc) ->
+    Acc;
+collect_waiting_handlers(N, Acc) ->
+    receive
+        {mock_openrouter_waiting, Handler} ->
+            collect_waiting_handlers(N - 1, [Handler | Acc])
+    after 5000 ->
+        ct:fail({timeout_waiting_for_handlers, N, length(Acc)})
+    end.
 
 collect_results(0, Acc) ->
     Acc;

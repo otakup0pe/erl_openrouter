@@ -2,7 +2,7 @@
 %% @private
 %% Internal module -- use {@link openrouter} for the public API.
 
-%% @doc Error classification and construction for the OpenRouter client.
+%% Error classification and construction for the OpenRouter client.
 %%
 %% Converts HTTP status codes, transport failures, and JSON error bodies into
 %% uniform `#api_error{}' records. Use {@link classify/1} for transport errors,
@@ -16,7 +16,7 @@
 -export([truncate_body/1]).
 
 -type error_type() :: auth_error | circuit_open | overloaded
-                    | rate_limited | worker_crashed.
+                    | invalid_request | rate_limited | worker_crashed.
 -export_type([error_type/0]).
 
 %% @doc Build a client-originated error

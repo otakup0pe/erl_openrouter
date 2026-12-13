@@ -37,7 +37,7 @@ These modules are the supported public interface:
 These are exported for inter-module use but not part of the public API.
 All marked `@private` in edoc.
 
-- `openrouter_client` -- gen_server, dispatches async workers per request. All API calls route through here for circuit breaker, rate limiting, and capacity control.
+- `openrouter_client` -- gen_server, dispatches async workers per request. All API calls route through here for in-flight capacity control; non-chat request/response verbs also use its standalone retry loop.
 - `openrouter_chat` -- chat request building, response parsing, tool wiring
 - `openrouter_embeddings` -- embedding request building, response parsing
 - `openrouter_models` -- model list response parsing
@@ -49,14 +49,23 @@ All marked `@private` in edoc.
 - `openrouter_error` -- error classification, `#api_error{}` construction
 - `openrouter_json` -- OTP 27 json / jsx fallback wrapper
 - `openrouter_backoff` -- exponential backoff with jitter (base * 2^n, capped, jittered)
-- `openrouter_telemetry` -- optional telemetry event emission (no-ops when telemetry not loaded)
 
 ### OTP infrastructure
 
 - `openrouter_app` -- application callback
-- `openrouter_sup` -- supervisor (starts client, rate_limiter, circuit_breaker)
-- `openrouter_rate_limiter` -- token bucket gen_server (fail-fast, no blocking)
-- `openrouter_circuit_breaker` -- closed/open/half_open gen_server (fail-fast)
+- `openrouter_sup` -- supervisor (starts `openrouter_usage` and `openrouter_client`)
+
+This app is standalone. Public chat uses `erl_llm` for basic retry and
+contract validation, then `openrouter_backend:send_chat/2` performs exactly one
+upstream attempt. The other request/response verbs use
+`openrouter_client`'s bounded retry loop; streaming is one attempt because a
+partially delivered stream cannot be replayed safely.
+
+Rate limiting, circuit breaking, route identity and cross-provider admission
+belong to an optional external orchestrator such as Lachesis. This application
+does not depend on Lachesis, register itself there, or call its internals.
+`openrouter_client:chat/2` remains a thin alias for `openrouter:chat/2`, so
+there is one chat path rather than two.
 
 ### Records
 
@@ -65,11 +74,11 @@ All marked `@private` in edoc.
 ### Key design decisions
 
 - Ensure all errors are returned as `{error, #api_error{}}` with `metadata => #{source => local | remote}`
-- Rate limiter and circuit breaker are fail-fast (reject immediately, no blocking)
+- External orchestrators own rate limiting and circuit breaking; do not add either primitive to `openrouter_sup`
+- Every `parse_response/1` can return `{unexpected_response, _}` or `{parse_error, _}`; both are in `?IS_RESPONSE_REASON` so they survive the neutral round trip instead of crashing the core, and callers still match the raw tuple
 - Workers are spawned per-request via `spawn_monitor`; the client gen_server dispatches but does not block
 - Route All API calls (including credits and generation) through `openrouter_client`
 - `max_in_flight` (default 50) caps concurrent spawned workers
-- `telemetry` is optional; `openrouter_telemetry` no-ops when not loaded
 - cowboy is test-only (mock server)
 
 ### Test layout

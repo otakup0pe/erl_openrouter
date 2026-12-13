@@ -6,7 +6,9 @@
 -include("openrouter.hrl").
 
 -export([start_link/0, start_link/1]).
--export([chat/2, chat_stream/2, embeddings/2, models/0, key_info/0, generation/1, credits/0]).
+-export([chat/2, chat_once/2, chat_stream/2,
+         embeddings/2, embeddings_once/2, models/0,
+         key_info/0, generation/1, credits/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -record(state, {
@@ -22,22 +24,18 @@
     in_flight = #{} :: #{reference() => {term(), atom()}}
 }).
 
+%% Transport settings shared by all upstream attempts.
 -record(call_config, {
+    provider = openrouter_provider_openrouter :: module(),
     auth :: term(),
     base_url :: string(),
     timeout :: pos_integer(),
-    max_retries :: non_neg_integer(),
-    backoff_base :: pos_integer(),
-    backoff_max :: pos_integer(),
-    extra_headers = [] :: [{string(), string()}],
-    rate_limiter :: atom() | pid() | undefined,
-    circuit_breaker :: atom() | pid() | undefined,
-    %% The AGGREGATE breaker, consulted alongside `circuit_breaker'. A
-    %% per-(model, op) breaker observes only its own slice, so a failure of
-    %% the SHARED path spreads thinly across many breakers and trips none.
-    %% `undefined' when `circuit_breaker' already IS the aggregate.
-    global_breaker :: atom() | pid() | undefined
+    extra_headers = [] :: [{string(), string()}]
 }).
+
+-type parse() :: fun((binary()) -> {ok, term()} | {error, #api_error{}}).
+-type request() ::
+    {get, string(), parse()} | {post, string(), binary(), parse()}.
 
 -spec start_link() -> {ok, pid()} | {error, term()}.
 start_link() ->
@@ -47,17 +45,36 @@ start_link() ->
 start_link(Opts) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, Opts, []).
 
--spec chat([map()], map()) -> {ok, #chat_response{}} | {error, term()}.
+%% @doc Send a chat completion request.
+%%
+%% The request holds one worker slot while its attempts are in progress.
+-spec chat([map()], map()) ->
+    {ok, #chat_response{}} | {error, openrouter:chat_error()}.
 chat(Messages, Opts) ->
     gen_server:call(?MODULE, {chat, Messages, Opts}, call_timeout()).
+
+%% @doc One upstream attempt, unmetered.
+%%
+%% Used by erl_llm and external orchestrators. It performs no retry,
+%% rate limiting or circuit breaking. It uses the same request builder
+%% and transport as chat/2.
+-spec chat_once([map()], map()) -> {ok, #chat_response{}} | {error, term()}.
+chat_once(Messages, Opts) ->
+    gen_server:call(?MODULE, {chat_once, Messages, Opts}, call_timeout()).
 
 -spec chat_stream([map()], map()) -> {ok, reference(), pid()} | {error, term()}.
 chat_stream(Messages, Opts) ->
     gen_server:call(?MODULE, {chat_stream, Messages, Opts}, call_timeout()).
 
--spec embeddings(binary() | [binary()], map()) -> {ok, #embedding_response{}} | {error, term()}.
+-spec embeddings(binary() | [binary()], map()) ->
+    {ok, #embedding_response{}} | {error, term()}.
 embeddings(Input, Opts) ->
     gen_server:call(?MODULE, {embeddings, Input, Opts}, call_timeout()).
+
+-spec embeddings_once(binary() | [binary()], map()) ->
+    {ok, #embedding_response{}} | {error, term()}.
+embeddings_once(Input, Opts) ->
+    gen_server:call(?MODULE, {embeddings_once, Input, Opts}, call_timeout()).
 
 -spec models() -> {ok, [map()]} | {error, term()}.
 models() ->
@@ -79,13 +96,20 @@ credits() ->
 call_timeout() ->
     application:get_env(erl_openrouter, call_timeout, 90000).
 
+%% @doc Retries after the initial attempt, so N here means N+1 attempts.
+-spec default_max_retries() -> non_neg_integer().
+default_max_retries() ->
+    maps:get(max_retries,
+             application:get_env(erl_openrouter, client_opts, #{}),
+             3).
+
 init(Opts) ->
     BaseUrl = maps:get(base_url, Opts,
         application:get_env(erl_openrouter, base_url, "https://openrouter.ai/api/v1")),
     Timeout = maps:get(timeout, Opts,
         application:get_env(erl_openrouter, timeout, 30000)),
     Auth = openrouter_auth:resolve(Opts),
-    MaxRetries = maps:get(max_retries, Opts, 3),
+    MaxRetries = maps:get(max_retries, Opts, default_max_retries()),
     BackoffBase = maps:get(backoff_base, Opts, 1000),
     BackoffMax = maps:get(backoff_max, Opts, 30000),
     MaxInFlight = maps:get(max_in_flight, Opts,
@@ -108,150 +132,52 @@ init(Opts) ->
         call_timeout = CallTimeout
     }}.
 
-handle_call({chat, Messages, Opts}, From, State) ->
+handle_call({Mode, Messages, Opts}, From, State)
+  when Mode =:= chat; Mode =:= chat_once ->
     case check_capacity(State) of
-        {error, _} = Err ->
-            {reply, Err, State};
-        ok ->
-            Config = build_call_config(Opts, State),
-            case check_auth(Config) of
-                {error, _} = Err ->
-                    {reply, Err, State};
-                ok ->
-                    Url = Config#call_config.base_url ++ "/chat/completions",
-                    try openrouter_chat:build_request(Messages, Opts) of
-                        Request ->
-                            Op = maps:get(operation, Opts, chat),
-                            NewState = spawn_post(From, Op, Url, Request, Config,
-                                                  fun openrouter_chat:parse_response/1, State),
-                            {noreply, NewState}
-                    catch
-                        error:{duplicate_tool_name, _} = Reason ->
-                            {reply, {error, Reason}, State};
-                        error:{invalid_tool, _} = Reason ->
-                            {reply, {error, Reason}, State};
-                        error:{stream_not_supported, _} = Reason ->
-                            {reply, {error, Reason}, State}
-                    end
-            end
+        {error, _} = Err -> {reply, Err, State};
+        ok -> chat_resolved(Mode, Messages, Opts, From, State)
     end;
 
 handle_call({chat_stream, Messages, Opts}, {CallerPid, _Tag}, State) ->
     case check_capacity(State) of
-        {error, _} = Err ->
-            {reply, Err, State};
-        ok ->
-            Config = build_call_config(Opts, State),
-            case check_auth(Config) of
-                {error, _} = Err ->
-                    {reply, Err, State};
-                ok ->
-                    Url = Config#call_config.base_url ++ "/chat/completions",
-                    Request = openrouter_chat:build_request(Messages, Opts),
-                    StreamRef = make_ref(),
-                    StreamOpts = #{
-                        auth => Config#call_config.auth,
-                        timeout => Config#call_config.timeout,
-                        extra_headers => Config#call_config.extra_headers,
-                        circuit_breaker => Config#call_config.circuit_breaker,
-                        global_breaker => Config#call_config.global_breaker
-                    },
-                    {WorkerPid, MonRef} = spawn_monitor(fun() ->
-                        openrouter_stream_worker:start(
-                            CallerPid, StreamRef, Url, Request, StreamOpts)
-                    end),
-                    NewInFlight = maps:put(MonRef, {{CallerPid, StreamRef}, chat_stream},
-                                           State#state.in_flight),
-                    {reply, {ok, StreamRef, WorkerPid}, State#state{in_flight = NewInFlight}}
-            end
+        {error, _} = Err -> {reply, Err, State};
+        ok -> stream_resolved(CallerPid, Messages, Opts, State)
     end;
 
 handle_call({embeddings, Input, Opts}, From, State) ->
-    case check_capacity(State) of
-        {error, _} = Err ->
-            {reply, Err, State};
-        ok ->
-            Config = build_call_config(Opts, State),
-            case check_auth(Config) of
-                {error, _} = Err ->
-                    {reply, Err, State};
-                ok ->
-                    Url = Config#call_config.base_url ++ "/embeddings",
-                    Request = openrouter_embeddings:build_request(Input, Opts),
-                    NewState = spawn_post(From, embeddings, Url, Request, Config,
-                                          fun openrouter_embeddings:parse_response/1, State),
-                    {noreply, NewState}
-            end
-    end;
+    dispatch(fun() -> embeddings_verb(Input, Opts, State) end,
+             Opts, From, State);
+
+handle_call({embeddings_once, Input, Opts}, From, State) ->
+    dispatch_once(fun() -> embeddings_verb(Input, Opts, State) end,
+                  Opts, From, State);
 
 handle_call(models, From, State) ->
-    case check_capacity(State) of
-        {error, _} = Err ->
-            {reply, Err, State};
-        ok ->
-            Config = build_call_config(#{}, State),
-            case check_auth(Config) of
-                {error, _} = Err ->
-                    {reply, Err, State};
-                ok ->
-                    Url = Config#call_config.base_url ++ "/models",
-                    NewState = spawn_get(From, models, Url, Config,
-                                         fun openrouter_models:parse_response/1, State),
-                    {noreply, NewState}
-            end
-    end;
+    dispatch(fun() ->
+                 account_verb(models, "/models",
+                              fun openrouter_models:parse_response/1, State)
+             end, #{}, From, State);
 
 handle_call(key_info, From, State) ->
-    case check_capacity(State) of
-        {error, _} = Err ->
-            {reply, Err, State};
-        ok ->
-            Config = build_call_config(#{}, State),
-            case check_auth(Config) of
-                {error, _} = Err ->
-                    {reply, Err, State};
-                ok ->
-                    Url = Config#call_config.base_url ++ "/auth/key",
-                    NewState = spawn_get(From, key_info, Url, Config,
-                                         fun openrouter_key:parse_response/1, State),
-                    {noreply, NewState}
-            end
-    end;
+    dispatch(fun() ->
+                 account_verb(key_info, "/auth/key",
+                              fun openrouter_key:parse_response/1, State)
+             end, #{}, From, State);
 
 handle_call({generation, GenId}, From, State) ->
-    case check_capacity(State) of
-        {error, _} = Err ->
-            {reply, Err, State};
-        ok ->
-            Config = build_call_config(#{}, State),
-            case check_auth(Config) of
-                {error, _} = Err ->
-                    {reply, Err, State};
-                ok ->
-                    Url = Config#call_config.base_url ++ "/generation?id="
-                          ++ binary_to_list(GenId),
-                    NewState = spawn_get(From, generation, Url, Config,
-                                         fun openrouter_generation:parse_response/1, State),
-                    {noreply, NewState}
-            end
-    end;
+    dispatch(fun() ->
+                 account_verb(
+                     generation,
+                     "/generation?id=" ++ binary_to_list(GenId),
+                     fun openrouter_generation:parse_response/1, State)
+             end, #{}, From, State);
 
 handle_call(credits, From, State) ->
-    case check_capacity(State) of
-        {error, _} = Err ->
-            {reply, Err, State};
-        ok ->
-            Config = build_call_config(#{}, State),
-            case check_auth(Config) of
-                {error, _} = Err ->
-                    {reply, Err, State};
-                ok ->
-                    Url = Config#call_config.base_url ++ "/credits",
-                    NewState = spawn_get(From, credits, Url, Config,
-                                         fun openrouter_credits:parse_response/1, State),
-                    {noreply, NewState}
-            end
-    end;
+    dispatch(fun() ->
+                 account_verb(credits, "/credits",
+                              fun openrouter_credits:parse_response/1, State)
+             end, #{}, From, State);
 
 handle_call(_Request, _From, State) ->
     {reply, {error, unknown_request}, State}.
@@ -297,6 +223,7 @@ terminate(_Reason, _State) ->
 
 %% Internal
 
+%% This cap counts HTTP workers, including streams.
 check_capacity(#state{in_flight = InFlight, max_in_flight = Max}) ->
     case maps:size(InFlight) >= Max of
         true ->
@@ -307,53 +234,225 @@ check_capacity(#state{in_flight = InFlight, max_in_flight = Max}) ->
             ok
     end.
 
-check_auth(#call_config{auth = {error, no_api_key}}) ->
-    {error, openrouter_error:local_error(
-        auth_error,
-        <<"No API key configured. Set OPENROUTER_API_KEY env var, "
-          "erl_openrouter app env api_key, or pass auth_callback in opts.">>)};
+check_auth(#call_config{
+              auth = {error, no_api_key}, provider = Provider}) ->
+    {error, Provider:auth_error()};
 check_auth(_) ->
     ok.
 
-build_call_config(Opts, #state{} = State) ->
-    Model = maps:get(model, Opts, undefined),
-    Op = maps:get(operation, Opts, undefined),
-    CB = resolve_circuit_breaker(Model, Op),
-    #call_config{
-        global_breaker = resolve_global_breaker(CB),
-        auth = resolve_request_auth(Opts, State#state.auth),
-        base_url = resolve_request_url(Opts, State#state.base_url),
-        timeout = resolve_request_timeout(Opts, State#state.timeout),
-        max_retries = State#state.max_retries,
-        backoff_base = State#state.backoff_base,
-        backoff_max = State#state.backoff_max,
-        extra_headers = resolve_extra_headers(Opts, State#state.extra_headers),
-        rate_limiter = resolve_named_process(openrouter_rate_limiter),
-        circuit_breaker = CB
+%% -- Native operations -----------------------------------------------
+
+dispatch(BuildVerb, Opts, From, State) ->
+    case check_capacity(State) of
+        {error, _} = Err -> {reply, Err, State};
+        ok -> dispatch_resolved(BuildVerb, Opts, From, State)
+    end.
+
+dispatch_resolved(BuildVerb, Opts, From, State) ->
+    case openrouter_provider_registry:resolve(Opts) of
+        {error, _} = Err ->
+            {reply, Err, State};
+        {ok, Provider} ->
+            Config = call_config(Opts, Provider, State),
+            case check_auth(Config) of
+                {error, _} = Err ->
+                    {reply, Err, State};
+                ok ->
+                    {noreply, start_request(
+                        BuildVerb(), Config, From, State)}
+            end
+    end.
+
+dispatch_once(BuildVerb, Opts, From, State) ->
+    case check_capacity(State) of
+        {error, _} = Err -> {reply, Err, State};
+        ok -> dispatch_once_resolved(BuildVerb, Opts, From, State)
+    end.
+
+dispatch_once_resolved(BuildVerb, Opts, From, State) ->
+    case openrouter_provider_registry:resolve(Opts) of
+        {error, _} = Err ->
+            {reply, Err, State};
+        {ok, Provider} ->
+            Config = call_config(Opts, Provider, State),
+            case check_auth(Config) of
+                {error, _} = Err ->
+                    {reply, Err, State};
+                ok ->
+                    {noreply, start_request_once(
+                        BuildVerb(), Config, From, State)}
+            end
+    end.
+
+start_request_once(Verb, Config, From, State) ->
+    Model = maps:get(model, Verb),
+    {_Pid, MonRef} = spawn_monitor(fun() ->
+        Result = exchange(maps:get(request, Verb), Config),
+        record_usage(Model, Result),
+        gen_server:reply(From, Result)
+    end),
+    track_worker(From, maps:get(name, Verb), MonRef, State).
+
+start_request(Verb, Config, From, State) ->
+    start_request(Verb, Config, From, State, State#state.max_retries).
+
+start_request(Verb, Config, From, State, MaxRetries) ->
+    Model = maps:get(model, Verb),
+    {_Pid, MonRef} = spawn_monitor(fun() ->
+        Result = request_with_retry(Verb, Config, State, MaxRetries, 0),
+        record_usage(Model, Result),
+        gen_server:reply(From, Result)
+    end),
+    track_worker(From, maps:get(name, Verb), MonRef, State).
+
+request_with_retry(Verb, Config, State, MaxRetries, Attempt) ->
+    Result = exchange(maps:get(request, Verb), Config),
+    case retryable(Result, Attempt, MaxRetries) of
+        true ->
+            timer:sleep(retry_delay(Result, Attempt, State)),
+            request_with_retry(Verb, Config, State, MaxRetries, Attempt + 1);
+        false ->
+            Result
+    end.
+
+retryable({error, #api_error{type = Type}}, Attempt,
+          Max) when Attempt < Max ->
+    lists:member(Type, [timeout, connect_failed, rate_limited,
+                        overloaded, server_error]);
+retryable({error, #api_error{}}, Attempt,
+          Max) when Attempt >= Max ->
+    false;
+retryable({error, {Kind, _Reason}}, _Attempt, _State)
+  when ?IS_RESPONSE_REASON(Kind) ->
+    false;
+retryable({ok, _Payload}, _Attempt, _State) ->
+    false.
+
+retry_delay({error, #api_error{metadata = Metadata}}, Attempt,
+            #state{backoff_base = Base, backoff_max = Max}) ->
+    Backoff = openrouter_backoff:delay(
+        Attempt, #{base => Base, max => Max}),
+    RetryAfter = case maps:find(retry_after_ms, Metadata) of
+        {ok, Ms} when is_integer(Ms), Ms > 0 -> Ms;
+        {ok, _Invalid} -> 0;
+        error -> 0
+    end,
+    max(Backoff, RetryAfter).
+
+account_verb(Name, Path, Parse, _State) ->
+    #{name => Name, model => <<>>, request => {get, Path, Parse}}.
+
+embeddings_verb(Input, Opts, _State) ->
+    #{
+        name => embeddings,
+        model => maps:get(model, Opts, <<>>),
+        request => {post, "/embeddings",
+                    openrouter_embeddings:build_request(Input, Opts),
+                    fun openrouter_embeddings:parse_response/1}
     }.
 
-%% ⚠️ `undefined' when the per-call breaker already IS the aggregate, which
-%% happens when no model was named. Recording one outcome twice into the
-%% same ratio window would inflate it toward the trip threshold.
-resolve_global_breaker(CB) ->
-    case resolve_named_process(openrouter_circuit_breaker) of
-        CB -> undefined;
-        Global -> Global
+-spec exchange(request(), #call_config{}) ->
+    {ok, term()} | {error, #api_error{} | openrouter:response_reason()}.
+exchange({get, Path, Parse}, #call_config{base_url = BaseUrl} = Config) ->
+    get_once(BaseUrl ++ Path, Config, Parse);
+exchange({post, Path, Body, Parse}, #call_config{base_url = BaseUrl} = Config) ->
+    post_once(BaseUrl ++ Path, Body, Config, Parse).
+
+%% -- Streaming -------------------------------------------------------
+
+stream_resolved(CallerPid, Messages, Opts, State) ->
+    case openrouter_provider_registry:resolve(Opts) of
+        {error, _} = Err ->
+            {reply, Err, State};
+        {ok, Provider} ->
+            Config = call_config(Opts, Provider, State),
+            case check_auth(Config) of
+                {error, _} = Err ->
+                    {reply, Err, State};
+                ok ->
+                    stream_request(CallerPid, Messages, Opts, Config, State)
+            end
     end.
 
-resolve_named_process(Name) ->
-    case whereis(Name) of
-        undefined -> undefined;
-        _Pid -> Name
+stream_request(CallerPid, Messages, Opts,
+               #call_config{provider = Provider} = Config, State) ->
+    try Provider:build_chat_request(Messages, Opts) of
+        Request ->
+            stream_admitted(CallerPid, Request, Opts, Config, State)
+    catch
+        error:{Kind, _} = Reason when ?IS_RAISED_LOCAL_REASON(Kind) ->
+            {reply, {error, Reason}, State}
     end.
 
-resolve_circuit_breaker(Model, Op) ->
-    case whereis(openrouter_circuit_breaker_sup) of
-        undefined ->
-            resolve_named_process(openrouter_circuit_breaker);
-        _Pid ->
-            openrouter_circuit_breaker_sup:ensure(Model, Op)
+stream_admitted(CallerPid, Request, _Opts,
+                #call_config{provider = Provider} = Config, State) ->
+    Url = Config#call_config.base_url ++ Provider:chat_path(),
+    StreamOpts = #{
+        provider => Provider,
+        auth => Config#call_config.auth,
+        timeout => Config#call_config.timeout,
+        extra_headers => Config#call_config.extra_headers
+    },
+    StreamRef = make_ref(),
+    {WorkerPid, MonRef} = spawn_monitor(fun() ->
+        openrouter_stream_worker:start(
+            CallerPid, StreamRef, Url, Request, StreamOpts)
+    end),
+    {reply, {ok, StreamRef, WorkerPid},
+     track_worker({CallerPid, StreamRef}, chat_stream, MonRef, State)}.
+
+%% -- Chat ------------------------------------------------------------
+
+chat_resolved(Mode, Messages, Opts, From, State) ->
+    case openrouter_provider_registry:resolve(Opts) of
+        {error, _} = Err ->
+            {reply, Err, State};
+        {ok, Provider} ->
+            Config = call_config(Opts, Provider, State),
+            case check_auth(Config) of
+                {error, _} = Err ->
+                    {reply, Err, State};
+                ok ->
+                    post_chat(Mode, Config, Messages, Opts, From, State)
+            end
     end.
+
+post_chat(Mode, #call_config{provider = Provider} = Config,
+          Messages, Opts, From, State) ->
+    try Provider:build_chat_request(Messages, Opts) of
+        Request ->
+            Verb = #{name => chat, model => extract_model(Request),
+                     request => {post, Provider:chat_path(), Request,
+                                 fun Provider:parse_chat_response/1}},
+            start_chat(Mode, Verb, Config, Opts, From, State)
+    catch
+        error:{Kind, _} = Reason when ?IS_RAISED_LOCAL_REASON(Kind) ->
+            {reply, {error, Reason}, State}
+    end.
+
+start_chat(chat_once, Verb, Config, _Opts, From, State) ->
+    {noreply, start_request_once(Verb, Config, From, State)};
+start_chat(chat, Verb, Config, Opts, From, State) ->
+    MaxRetries = maps:get(max_retries, Opts, State#state.max_retries),
+    case is_integer(MaxRetries) andalso MaxRetries >= 0 of
+        true ->
+            {noreply, start_request(Verb, Config, From, State, MaxRetries)};
+        false ->
+            Error = openrouter_error:local_error(
+                invalid_request, <<"max_retries must be a non-negative integer">>),
+            {reply, {error, Error}, State}
+    end.
+
+%% -- Transport -------------------------------------------------------
+
+call_config(Opts, Provider, #state{} = State) ->
+    #call_config{
+        provider = Provider,
+        auth = Provider:resolve_auth(Opts, State#state.auth),
+        base_url = Provider:base_url(Opts, State#state.base_url),
+        timeout = resolve_request_timeout(Opts, State#state.timeout),
+        extra_headers = resolve_extra_headers(Opts, State#state.extra_headers)
+    }.
 
 resolve_extra_headers(Opts, Default) when is_map(Opts) ->
     case maps:get(extra_headers, Opts, undefined) of
@@ -364,195 +463,49 @@ resolve_extra_headers(Opts, Default) when is_map(Opts) ->
             Default
     end.
 
-resolve_request_auth(Opts, DefaultAuth) when is_map(Opts) ->
-    case maps:is_key(auth_callback, Opts) of
-        true ->
-            case openrouter_auth:resolve(Opts) of
-                {error, no_api_key} -> DefaultAuth;
-                Resolved -> Resolved
-            end;
-        false ->
-            DefaultAuth
-    end.
-
-resolve_request_url(Opts, DefaultUrl) when is_map(Opts) ->
-    maps:get(base_url, Opts, DefaultUrl).
-
 resolve_request_timeout(Opts, DefaultTimeout) when is_map(Opts) ->
     maps:get(timeout, Opts, DefaultTimeout).
-
-spawn_post(From, Op, Url, Request, Config, ParseFun, State) ->
-    {_Pid, MonRef} = spawn_monitor(fun() ->
-        Model = extract_model(Request),
-        Meta = #{operation => Op, model => Model},
-        Result = openrouter_telemetry:span(
-            [erl_openrouter, request],
-            Meta,
-            fun() ->
-                {Res, Attempts} = do_post_with_retry(Url, Request, Config, ParseFun),
-                StopMeta = maps:merge(Meta, result_measurements(Res)),
-                {Res, StopMeta#{attempts => Attempts}}
-            end),
-        record_usage(Model, Result),
-        gen_server:reply(From, Result)
-    end),
-    track_worker(From, Op, MonRef, State).
-
-spawn_get(From, Op, Url, Config, ParseFun, State) ->
-    {_Pid, MonRef} = spawn_monitor(fun() ->
-        Meta = #{operation => Op, model => undefined},
-        Result = openrouter_telemetry:span(
-            [erl_openrouter, request],
-            Meta,
-            fun() ->
-                {Res, Attempts} = do_get_with_retry(Url, Config, ParseFun),
-                StopMeta = maps:merge(Meta, result_measurements(Res)),
-                {Res, StopMeta#{attempts => Attempts}}
-            end),
-        gen_server:reply(From, Result)
-    end),
-    track_worker(From, Op, MonRef, State).
 
 track_worker(From, Op, MonRef, State) ->
     NewInFlight = maps:put(MonRef, {From, Op}, State#state.in_flight),
     State#state{in_flight = NewInFlight}.
 
-do_post_with_retry(Url, Request, Config, ParseFun) ->
-    case pre_flight_checks(Config) of
-        ok ->
-            {Res, Attempts} = with_retry(fun() ->
-                Result = openrouter_http:post(Url, Request,
-                                              Config#call_config.auth,
-                                              Config#call_config.timeout,
-                                              Config#call_config.extra_headers),
-                classify_http_result(Result, ParseFun, Config)
-            end, Config),
-            {Res, Attempts};
-        {error, _} = Err ->
-            {Err, 0}
-    end.
+post_once(Url, Request, #call_config{provider = Provider} = Config, Parse) ->
+    Headers = Provider:headers(
+        Config#call_config.auth, Config#call_config.extra_headers),
+    classify_http_result(
+        openrouter_http:post_headers(
+            Url, Request, Headers, Config#call_config.timeout),
+        Parse, Config).
 
-do_get_with_retry(Url, Config, ParseFun) ->
-    case pre_flight_checks(Config) of
-        ok ->
-            {Res, Attempts} = with_retry(fun() ->
-                Result = openrouter_http:get(Url,
-                                             Config#call_config.auth,
-                                             Config#call_config.timeout,
-                                             Config#call_config.extra_headers),
-                classify_http_result(Result, ParseFun, Config)
-            end, Config),
-            {Res, Attempts};
-        {error, _} = Err ->
-            {Err, 0}
-    end.
+get_once(Url, Config, Parse) ->
+    classify_http_result(
+        openrouter_http:get(
+            Url, Config#call_config.auth, Config#call_config.timeout,
+            Config#call_config.extra_headers),
+        Parse, Config).
 
-pre_flight_checks(#call_config{rate_limiter = RL} = Config) ->
-    case check_breakers(Config) of
-        ok -> check_rate_limiter(RL);
-        {error, _} = Err -> Err
-    end.
-
-%% EITHER breaker open blocks the call: the aggregate is the only one that
-%% can see a shared-path failure spread across models.
-check_breakers(#call_config{circuit_breaker = CB, global_breaker = GB}) ->
-    case check_circuit_breaker(CB) of
-        ok -> check_circuit_breaker(GB);
-        {error, _} = Err -> Err
-    end.
-
-check_circuit_breaker(undefined) -> ok;
-check_circuit_breaker(CB) ->
-    case openrouter_circuit_breaker:allow(CB) of
-        ok -> ok;
-        {error, circuit_open} ->
-            {error, openrouter_error:local_error(
-                circuit_open,
-                <<"Circuit breaker open -- upstream appears unhealthy">>)}
-    end.
-
-check_rate_limiter(undefined) -> ok;
-check_rate_limiter(RL) ->
-    case openrouter_rate_limiter:acquire(RL) of
-        ok -> ok;
-        {error, rate_limited} ->
-            openrouter_telemetry:event(
-                [erl_openrouter, rate_limiter, rejected], #{}, #{}),
-            {error, openrouter_error:local_error(
-                rate_limited,
-                <<"Local rate limiter exhausted">>)}
-    end.
-
-classify_http_result({ok, 200, Headers, Body}, ParseFun, Config) ->
-    record_breakers_success(Config),
-    RequestId = openrouter_http:find_request_id(Headers),
-    inject_request_id(ParseFun(Body), RequestId);
-classify_http_result({ok, StatusCode, Headers, Body}, _ParseFun, Config)
-  when StatusCode =:= 429; StatusCode >= 500 ->
-    record_breakers_failure(Config),
-    RetryAfter = openrouter_http:parse_retry_after(Headers),
-    RequestId = openrouter_http:find_request_id(Headers),
+%% Whether a failure is worth another attempt is the core's decision,
+%% taken from error METADATA, so everything this reports has to travel
+%% in the error rather than alongside it.
+classify_http_result({ok, 200, Headers, Body}, ParseFun,
+                     #call_config{provider = Provider}) ->
+    inject_request_id(ParseFun(Body), Provider:find_request_id(Headers));
+classify_http_result({ok, StatusCode, Headers, Body}, _ParseFun,
+                     #call_config{provider = Provider}) ->
     Error = inject_request_id_into_error(
-                openrouter_error:classify(StatusCode, Body), RequestId),
-    {retry, Error, RetryAfter};
-classify_http_result({ok, StatusCode, Headers, Body}, _ParseFun, _Config) ->
-    RequestId = openrouter_http:find_request_id(Headers),
-    Error = inject_request_id_into_error(
-                openrouter_error:classify(StatusCode, Body), RequestId),
-    {error, Error};
-classify_http_result({error, Reason}, _ParseFun, Config) ->
-    record_breakers_failure(Config),
+                Provider:classify_error(StatusCode, Body),
+                Provider:find_request_id(Headers)),
+    {error, with_retry_after(Error, Provider:parse_retry_after(Headers))};
+classify_http_result({error, Reason}, _ParseFun, _Config) ->
     {error, openrouter_error:classify(Reason)}.
 
-record_breakers_success(#call_config{circuit_breaker = CB,
-                                     global_breaker = GB}) ->
-    record_cb_success(CB),
-    record_cb_success(GB).
-
-record_breakers_failure(#call_config{circuit_breaker = CB,
-                                     global_breaker = GB}) ->
-    record_cb_failure(CB),
-    record_cb_failure(GB).
-
-record_cb_success(undefined) -> ok;
-record_cb_success(CB) -> openrouter_circuit_breaker:record_success(CB).
-
-record_cb_failure(undefined) -> ok;
-record_cb_failure(CB) -> openrouter_circuit_breaker:record_failure(CB).
-
-with_retry(Fun, Config) ->
-    with_retry(Fun, 0, Config).
-
-with_retry(Fun, Attempt, #call_config{max_retries = MaxRetries} = Config) ->
-    case Fun() of
-        {retry, _, RetryAfter} when Attempt < MaxRetries ->
-            BackoffOpts = #{
-                base => Config#call_config.backoff_base,
-                max => Config#call_config.backoff_max
-            },
-            ComputedMs = openrouter_backoff:delay(Attempt + 1, BackoffOpts),
-            RetryAfterMs = case RetryAfter of
-                               N when is_integer(N), N > 0 -> N * 1000;
-                               N when is_integer(N) -> 0;
-                               undefined -> 0
-                           end,
-            DelayMs = max(ComputedMs, RetryAfterMs),
-            openrouter_telemetry:event(
-                [erl_openrouter, request, retry],
-                #{delay_ms => DelayMs},
-                #{attempt => Attempt + 1, max_retries => MaxRetries}),
-            timer:sleep(DelayMs),
-            case check_breakers(Config) of
-                ok ->
-                    with_retry(Fun, Attempt + 1, Config);
-                {error, _} = Err ->
-                    {Err, Attempt + 1}
-            end;
-        {retry, LastError, _} ->
-            {{error, LastError}, Attempt + 1};
-        Other ->
-            {Other, Attempt + 1}
-    end.
+%% parse_retry_after/1 yields seconds or undefined.
+with_retry_after(#api_error{} = Error, undefined) ->
+    Error;
+with_retry_after(#api_error{metadata = Meta} = Error, Seconds)
+  when is_integer(Seconds), Seconds > 0, is_map(Meta) ->
+    Error#api_error{metadata = Meta#{retry_after_ms => Seconds * 1000}}.
 
 extract_model(RequestBinary) when is_binary(RequestBinary) ->
     try
@@ -564,17 +517,6 @@ extract_model(RequestBinary) when is_binary(RequestBinary) ->
     catch
         error:badarg -> undefined
     end.
-
-result_measurements({ok, #chat_response{usage = Usage}}) when is_map(Usage) ->
-    #{status => ok,
-      tokens_prompt => maps:get(<<"prompt_tokens">>, Usage, 0),
-      tokens_completion => maps:get(<<"completion_tokens">>, Usage, 0)};
-result_measurements({ok, _}) ->
-    #{status => ok};
-result_measurements({error, #api_error{type = Type, code = Code}}) ->
-    #{status => error, error_type => Type, status_code => Code};
-result_measurements({error, _}) ->
-    #{status => error}.
 
 record_usage(Model, {ok, #chat_response{usage = Usage}}) ->
     openrouter_usage:record(Model, Usage);

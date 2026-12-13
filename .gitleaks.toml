@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Local rebar3 build output and downloaded dependencies"
+paths = ['''(^|/)_build/''']

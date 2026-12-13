@@ -5,7 +5,9 @@
 [![Release](https://img.shields.io/github/v/release/otakup0pe/erl_openrouter)](https://github.com/otakup0pe/erl_openrouter/releases)
 [![License](https://img.shields.io/github/license/otakup0pe/erl_openrouter)](https://github.com/otakup0pe/erl_openrouter/blob/mainline/LICENSE)
 
-Erlang/OTP client for the [OpenRouter API](https://openrouter.ai/). Chat completions, tool use, embeddings, rate limiting, circuit breaking, and telemetry.
+Erlang/OTP client for the [OpenRouter API](https://openrouter.ai/). Chat completions, tool use, embeddings, streaming, and retries.
+
+[API reference](https://otakup0pe.github.io/erl_openrouter/) · [Usage guide](docs/usage.md)
 
 ## Requirements
 
@@ -20,7 +22,7 @@ Add `erl_openrouter` to your `rebar.config` deps, picking a version from
 Set your API key and make a request:
 
 ```erlang
-%% export OPENROUTER_API_KEY="sk-or-..." in your shell, then:
+%% Set OPENROUTER_API_KEY in your shell before starting the application.
 application:ensure_all_started(erl_openrouter),
 {ok, Response} = openrouter:chat([
     #{<<"role">> => <<"user">>, <<"content">> => <<"Hello">>}
@@ -31,36 +33,38 @@ Auth can also be set via application env (`api_key`) or per-request callback (`a
 
 ## Configuration
 
-Two commonly adjusted settings. See
-[`erl_openrouter.app.src`](src/erl_openrouter.app.src) and
-`openrouter_client:init/1` for the full set.
+Two commonly adjusted settings. The full set, with defaults, is in the
+[configuration reference](docs/usage.md#configuration-reference).
 
 * `timeout` (default `30000`) -- HTTP request timeout in milliseconds.
 * `max_in_flight` (default `50`) -- Maximum concurrent requests before backpressure kicks in.
 
-Rate limiter and circuit breaker start with sensible defaults (60
-req/min token bucket, 5-failure circuit breaker with 30s
-reset). Override via `rate_limiter_opts` and `circuit_breaker_opts` in
-application env.
+Native chat, embeddings and other request/response calls use the client's
+retry and backoff settings. A stream is one attempt. The
+`erl_llm_backend` chat and embeddings callbacks each make exactly one upstream
+attempt and return provider-neutral values so an external orchestrator owns
+retry policy. Rate limiting, circuit breaking, route identity, and admission
+policy belong to an optional external orchestrator such as
+[lachesis](https://github.com/otakup0pe/lachesis), not this provider app.
 
 ## Features
 
 * Chat completions with tool use (function calling, parallel tool calls, tool_choice)
 * Thinking model content block normalization
 * Embeddings, model listing, key info, credits
-* API fault tolerance via token bucket rate limiter, circuit breaker, retries, and exponential backoff
+* Streaming chat completions over SSE, with cancellation
+* Standalone retry and exponential backoff, with one-attempt backend dispatch for external orchestrators
 * Generation stats endpoint for server-side request diagnostics
-* Optional telemetry events
 
 See [docs/usage.md](docs/usage.md) for detailed examples (chat, tool
-use, error handling, telemetry, generation stats).
+use, streaming, error handling, retries, generation stats).
 
 ## Testing
 
-Tests run in Docker via `make test`, or locally with `make local-test`
-(requires OTP 27+). Integration tests against the live OpenRouter API
-run with `OPENROUTER_API_KEY=sk-or-... make integration`. Note that
-integration tests make use of a non-free model.
+Run `make test` for the development suite and `make test-locked` to test
+with release dependencies. `make docs` builds the API reference in `doc/`.
+Run the live suite with an exported `OPENROUTER_API_KEY` and `make integration`.
+The live suite uses a paid model.
 
 ## Note on AI Usage
 

@@ -13,7 +13,9 @@
     chat_request_body_structure/1,
     chat_response_parsed_correctly/1,
     chat_with_tool_calls_response/1,
-    chat_with_cost_tracking/1
+    chat_with_cost_tracking/1,
+    explicit_openrouter_route_preserves_contract/1,
+    unsupported_provider_route_rejected/1
 ]).
 
 all() -> [{group, chat_completions}].
@@ -27,7 +29,9 @@ groups() ->
         chat_request_body_structure,
         chat_response_parsed_correctly,
         chat_with_tool_calls_response,
-        chat_with_cost_tracking
+        chat_with_cost_tracking,
+        explicit_openrouter_route_preserves_contract,
+        unsupported_provider_route_rejected
     ]}].
 
 init_per_suite(Config) ->
@@ -181,3 +185,22 @@ chat_with_cost_tracking(_Config) ->
     mock_openrouter:set_response({200, CostBody}),
     {ok, Response} = openrouter:chat([#{<<"role">> => <<"user">>, <<"content">> => <<"hi">>}]),
     ?assertEqual(0.00003, Response#chat_response.cost).
+
+explicit_openrouter_route_preserves_contract(_Config) ->
+    Messages = [#{<<"role">> => <<"user">>, <<"content">> => <<"Hello">>}],
+    {ok, Response} = openrouter:chat(
+        Messages,
+        #{provider_route => openrouter, model => <<"test/model">>}),
+    ?assertMatch(#chat_response{}, Response),
+    #{body := RequestBody, headers := Headers} =
+        mock_openrouter:last_request(),
+    {ok, Request} = openrouter_json:decode(RequestBody),
+    ?assertEqual(<<"test/model">>, maps:get(<<"model">>, Request)),
+    ?assertMatch(<<"Bearer ", _/binary>>,
+        maps:get(<<"authorization">>, Headers)).
+
+unsupported_provider_route_rejected(_Config) ->
+    Messages = [#{<<"role">> => <<"user">>, <<"content">> => <<"Hello">>}],
+    ?assertEqual(
+        {error, {unsupported_provider_route, unknown}},
+        openrouter:chat(Messages, #{provider_route => unknown})).
