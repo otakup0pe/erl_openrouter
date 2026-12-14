@@ -6,15 +6,15 @@
     {applications, [
         kernel,
         stdlib,
-        inets,
-        ssl,
-        crypto,
+        public_key,
+        hackney,
         erl_llm
     ]},
     {optional_applications, [jsx]},
     {env, [
         {base_url, "https://openrouter.ai/api/v1"},
-        {timeout, 30000}
+        {timeout, 30000},
+        {log_upstream_errors, false}
     ]},
     {modules, []},
     {licenses, ["Apache-2.0"]},

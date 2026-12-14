@@ -20,6 +20,7 @@ start() ->
     start(#{}).
 
 start(_Opts) ->
+    {ok, _} = application:ensure_all_started(hackney),
     %% Idempotent: clean up any leftover state from a prior suite
     %% that crashed without calling stop().
     catch cowboy:stop_listener(mock_openrouter_listener),

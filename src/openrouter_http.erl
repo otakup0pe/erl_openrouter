@@ -6,7 +6,7 @@
          post_stream/5, post_stream_headers/4]).
 -export([headers/1, headers/2]).
 -export([parse_retry_after/1]).
--export([find_request_id/1]).
+-export([find_request_id/1, response_headers/1]).
 
 -type extra_header() :: {string(), string()}.
 -type extra_headers() :: [extra_header()].
@@ -23,14 +23,7 @@ get(Url, Auth, Timeout) ->
           ExtraHeaders :: extra_headers()) ->
     {ok, integer(), resp_headers(), binary()} | {error, term()}.
 get(Url, Auth, Timeout, ExtraHeaders) ->
-    Headers = headers(Auth, ExtraHeaders),
-    Request = {Url, Headers},
-    case httpc:request(get, Request, [{timeout, Timeout}], [{body_format, binary}]) of
-        {ok, {{_, StatusCode, _}, RespHeaders, Body}} ->
-            {ok, StatusCode, RespHeaders, Body};
-        {error, Reason} ->
-            {error, Reason}
-    end.
+    request(get, Url, headers(Auth, ExtraHeaders), <<>>, Timeout).
 
 -spec post(Url :: string(), Body :: binary(), Auth :: term(), Timeout :: pos_integer()) ->
     {ok, integer(), resp_headers(), binary()} | {error, term()}.
@@ -48,19 +41,12 @@ post(Url, Body, Auth, Timeout, ExtraHeaders) ->
                    Timeout :: pos_integer()) ->
     {ok, integer(), resp_headers(), binary()} | {error, term()}.
 post_headers(Url, Body, Headers, Timeout) ->
-    ContentType = "application/json",
-    Request = {Url, Headers, ContentType, Body},
-    case httpc:request(post, Request, [{timeout, Timeout}], [{body_format, binary}]) of
-        {ok, {{_, StatusCode, _}, RespHeaders, RespBody}} ->
-            {ok, StatusCode, RespHeaders, RespBody};
-        {error, Reason} ->
-            {error, Reason}
-    end.
+    request(post, Url, Headers, Body, Timeout).
 
 -spec post_stream(Url :: [byte()], Body :: binary(), Auth :: term(),
                   Timeout :: pos_integer(),
                   ExtraHeaders :: [{string(), string()}]) ->
-    {ok, reference()} | {error, term()}.
+    {ok, pid()} | {error, term()}.
 post_stream(Url, Body, Auth, Timeout, ExtraHeaders) ->
     post_stream_headers(
         Url, Body, headers(Auth, ExtraHeaders), Timeout).
@@ -68,15 +54,60 @@ post_stream(Url, Body, Auth, Timeout, ExtraHeaders) ->
 -spec post_stream_headers(Url :: string(), Body :: binary(),
                           Headers :: [{string(), string()}],
                           Timeout :: pos_integer()) ->
-    {ok, reference()} | {error, term()}.
+    {ok, pid()} | {error, term()}.
 post_stream_headers(Url, Body, Headers, Timeout) ->
-    ContentType = "application/json",
-    Request = {Url, Headers, ContentType, Body},
-    case httpc:request(post, Request, [{timeout, Timeout}],
-                       [{sync, false}, {stream, self}]) of
-        {ok, RequestId} -> {ok, RequestId};
+    Options = [{async, once} | transport_options(Timeout)],
+    case send(post, Url, Headers, Body, Options) of
+        {ok, Connection} when is_pid(Connection) -> {ok, Connection};
         {error, Reason} -> {error, Reason}
     end.
+
+request(Method, Url, Headers, Body, Timeout) ->
+    %% Bound the full exchange as well as the individual socket operations.
+    ReplyTo = alias(),
+    {Worker, Monitor} = spawn_monitor(fun() ->
+        ReplyTo ! {ReplyTo, send_request(Method, Url, Headers, Body, Timeout)}
+    end),
+    try
+        receive
+            {ReplyTo, Result} -> Result;
+            {'DOWN', Monitor, process, Worker, Reason} -> exit(Reason)
+        after Timeout ->
+            exit(Worker, kill),
+            {error, timeout}
+        end
+    after
+        unalias(ReplyTo),
+        demonitor(Monitor, [flush]),
+        receive {ReplyTo, _LateResult} -> ok after 0 -> ok end
+    end.
+
+send_request(Method, Url, Headers, Body, Timeout) ->
+    case send(Method, Url, Headers, Body, transport_options(Timeout)) of
+        {ok, Status, ResponseHeaders, ResponseBody} ->
+            {ok, Status, response_headers(ResponseHeaders), ResponseBody};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+send(Method, Url, Headers, Body, Options) ->
+    WireHeaders = [{iolist_to_binary(Name), iolist_to_binary(Value)}
+                   || {Name, Value} <- Headers],
+    hackney:request(Method, iolist_to_binary(Url), WireHeaders, Body, Options).
+
+response_headers(Headers) ->
+    [{binary_to_list(Name), binary_to_list(Value)} || {Name, Value} <- Headers].
+
+transport_options(Timeout) ->
+    [
+        {protocols, [http1]},
+        {pool, false},
+        {follow_redirect, false},
+        {connect_timeout, Timeout},
+        {send_timeout, Timeout},
+        {recv_timeout, Timeout},
+        {ssl_options, [{verify, verify_peer}, {cacerts, public_key:cacerts_get()}]}
+    ].
 
 -spec headers(Auth :: term()) -> [{string(), string()}, ...].
 headers(Auth) ->

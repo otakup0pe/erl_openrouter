@@ -45,7 +45,7 @@ All marked `@private` in edoc.
 - `openrouter_generation` -- generation stats response parsing
 - `openrouter_credits` -- credits response parsing
 - `openrouter_stream` -- SSE parser (parser only, transport not yet wired)
-- `openrouter_http` -- httpc wrapper, returns `{ok, Status, Headers, Body}`
+- `openrouter_http` -- Hackney wrapper, returns `{ok, Status, Headers, Body}`
 - `openrouter_error` -- error classification, `#api_error{}` construction
 - `openrouter_json` -- OTP 27 json / jsx fallback wrapper
 - `openrouter_backoff` -- exponential backoff with jitter (base * 2^n, capped, jittered)

@@ -12,7 +12,8 @@
     rate_limited_429/1,
     server_error_500/1,
     error_with_message/1,
-    error_with_metadata/1
+    error_with_metadata/1,
+    single_upstream_attempt/1
 ]).
 
 all() -> [{group, error_handling}].
@@ -25,7 +26,8 @@ groups() ->
         rate_limited_429,
         server_error_500,
         error_with_message,
-        error_with_metadata
+        error_with_metadata,
+        single_upstream_attempt
     ]}].
 
 init_per_suite(Config) ->
@@ -116,3 +118,15 @@ error_with_metadata(_Config) ->
     Metadata = Error#api_error.metadata,
     ?assertEqual(60, maps:get(<<"retry_after">>, Metadata)),
     ?assertEqual(100, maps:get(<<"limit">>, Metadata)).
+
+single_upstream_attempt(Config) ->
+    Body = <<"{\"error\":{\"code\":503,\"message\":\"Unavailable\"}}">>,
+    mock_openrouter:set_handler(fun(_Method, Endpoint, _Body, _Headers, Req) ->
+        Response = cowboy_req:reply(503, #{<<"retry-after">> => <<"0">>}, Body, Req),
+        {ok, Response, Endpoint}
+    end),
+    Message = erl_llm:new_message(#{role => user, content => <<"test">>}),
+    Endpoint = list_to_binary(proplists:get_value(base_url, Config)),
+    {error, Error} = openrouter_backend:send_chat([Message], #{endpoint => Endpoint}),
+    ?assertEqual(503, erl_llm:error_code(Error)),
+    ?assertEqual(1, mock_openrouter:request_count()).

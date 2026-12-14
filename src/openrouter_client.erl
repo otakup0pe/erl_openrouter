@@ -9,6 +9,7 @@
 -export([chat/2, chat_once/2, chat_stream/2,
          embeddings/2, embeddings_once/2, models/0,
          key_info/0, generation/1, credits/0]).
+-export([classify_http_error/4]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -record(state, {
@@ -490,15 +491,44 @@ get_once(Url, Config, Parse) ->
 %% in the error rather than alongside it.
 classify_http_result({ok, 200, Headers, Body}, ParseFun,
                      #call_config{provider = Provider}) ->
-    inject_request_id(ParseFun(Body), Provider:find_request_id(Headers));
+    RequestId = Provider:find_request_id(Headers),
+    case ParseFun(Body) of
+        {error, _} = Error ->
+            log_upstream_error(200, RequestId, Body),
+            inject_request_id(Error, RequestId);
+        {ok, _} = Success ->
+            inject_request_id(Success, RequestId)
+    end;
 classify_http_result({ok, StatusCode, Headers, Body}, _ParseFun,
                      #call_config{provider = Provider}) ->
-    Error = inject_request_id_into_error(
-                Provider:classify_error(StatusCode, Body),
-                Provider:find_request_id(Headers)),
-    {error, with_retry_after(Error, Provider:parse_retry_after(Headers))};
+    classify_http_error(Provider, StatusCode, Headers, Body);
 classify_http_result({error, Reason}, _ParseFun, _Config) ->
     {error, openrouter_error:classify(Reason)}.
+
+-spec classify_http_error(module(), integer(), openrouter_http:resp_headers(), binary()) ->
+    {error, #api_error{}}.
+classify_http_error(Provider, StatusCode, Headers, Body) ->
+    RequestId = Provider:find_request_id(Headers),
+    log_upstream_error(StatusCode, RequestId, Body),
+    Error = inject_request_id_into_error(
+                Provider:classify_error(StatusCode, Body), RequestId),
+    {error, with_retry_after(Error, Provider:parse_retry_after(Headers))}.
+
+log_upstream_error(Status, RequestId, Body) ->
+    case application:get_env(erl_openrouter, log_upstream_errors) of
+        {ok, true} ->
+            SampleSize = min(byte_size(Body), 512),
+            logger:notice(#{
+                what => upstream_error_response,
+                provider => openrouter,
+                status => Status,
+                request_id => RequestId,
+                body_sample => binary:copy(binary:part(Body, 0, SampleSize)),
+                body_truncated => byte_size(Body) > SampleSize
+            });
+        _Disabled ->
+            ok
+    end.
 
 %% parse_retry_after/1 yields seconds or undefined.
 with_retry_after(#api_error{} = Error, undefined) ->

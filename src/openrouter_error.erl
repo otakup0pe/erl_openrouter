@@ -36,19 +36,21 @@ classify(timeout = Reason) ->
     #api_error{type = timeout, message = <<"Request timed out">>,
                metadata = #{reason => Reason, source => remote}};
 classify({failed_connect, Inner} = Reason) when is_list(Inner) ->
-    Message = connect_failure_message(Inner),
-    #api_error{type = connect_failed, message = Message,
-               metadata = #{reason => Reason, source => remote}};
+    connect_error(Reason, extract_connect_cause(Inner));
+classify(Reason) when Reason =:= nxdomain; Reason =:= ehostunreach;
+                      Reason =:= enetunreach; Reason =:= econnrefused;
+                      Reason =:= econnreset; Reason =:= connect_timeout ->
+    connect_error(Reason, Reason);
+classify({tls_alert, _} = Reason) ->
+    connect_error(Reason, Reason);
 classify(Reason) ->
     #api_error{type = server_error,
                message = iolist_to_binary(io_lib:format("~p", [Reason])),
                metadata = #{reason => Reason, source => remote}}.
 
-%% Produce human-readable messages from httpc error tuple. Bubble up
-%% details so consumers can actually see details.
-connect_failure_message(Inner) ->
-    Cause = extract_connect_cause(Inner),
-    format_connect_cause(Cause).
+connect_error(Reason, Cause) ->
+    #api_error{type = connect_failed, message = format_connect_cause(Cause),
+               metadata = #{reason => Reason, source => remote}}.
 
 extract_connect_cause([]) ->
     unknown;
@@ -61,7 +63,7 @@ extract_connect_cause([Cause | _]) ->
 
 format_connect_cause(nxdomain) ->
     <<"DNS lookup failed: nxdomain">>;
-format_connect_cause(timeout) ->
+format_connect_cause(Timeout) when Timeout =:= timeout; Timeout =:= connect_timeout ->
     <<"Connect timed out">>;
 format_connect_cause(ehostunreach) ->
     <<"Host unreachable">>;

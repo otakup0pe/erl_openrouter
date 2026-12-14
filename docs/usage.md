@@ -53,6 +53,12 @@ ToolResult = openrouter_tools:encode_tool_result_message(
 
 ## Error Handling
 
+Set `log_upstream_errors` to `true` in the `erl_openrouter` application
+environment to emit a notice for each upstream error response. The event
+includes the HTTP status, request ID when supplied, and up to 512 bytes of the
+response body. Sampling is off by default. Enable it with a log destination
+appropriate for provider responses, which can contain request content.
+
 All first party API errors return `{error, #api_error{}}` with a `type` atom and
 `metadata` map. Local failures such as missing auth or exhausted in-flight
 capacity carry `source => local`; upstream errors carry `source => remote`.
@@ -110,6 +116,7 @@ All settings are optional application env keys under `erl_openrouter`.
 |-----|---------|-------------|
 | `base_url` | `"https://openrouter.ai/api/v1"` | API base URL |
 | `timeout` | `30000` | HTTP request timeout (ms) |
+| `log_upstream_errors` | `false` | Log a sample of upstream error responses |
 | `api_key` | `undefined` | API key (binary or string). Falls back to `OPENROUTER_API_KEY` env var |
 | `max_in_flight` | `50` | Maximum concurrent in-flight requests |
 | `call_timeout` | `90000` | Whole-call timeout including retries (ms) |
