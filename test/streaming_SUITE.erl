@@ -17,6 +17,7 @@
     stream_partial_chunks/1,
     stream_cancel/1,
     stream_incomplete/1,
+    stream_reports_upstream_error/1,
     stream_through_client/1,
     stream_explicit_openrouter_route/1,
     stream_unknown_route_rejected/1,
@@ -36,7 +37,8 @@ groups() ->
         stream_tool_call,
         stream_partial_chunks,
         stream_cancel,
-        stream_incomplete
+        stream_incomplete,
+        stream_reports_upstream_error
     ]},
     {client_streaming, [sequence], [
         stream_through_client,
@@ -94,6 +96,47 @@ end_per_testcase(TC, Config) when TC =:= stream_through_client;
 end_per_testcase(_TC, _Config) ->
     mock_openrouter:stop(),
     ok.
+
+stream_reports_upstream_error(Config) ->
+    Body = binary:copy(<<"upstream details ">>, 64),
+    Sample = binary:part(Body, 0, 512),
+    mock_openrouter:set_handler(fun(_Method, Endpoint, _Body, _Headers, Req) ->
+        Resp = cowboy_req:reply(503, #{
+            <<"retry-after">> => <<"0">>,
+            <<"x-request-id">> => <<"stream-wire-503">>
+        }, Body, Req),
+        {ok, Resp, Endpoint}
+    end),
+    Capture = fun
+        (#{msg := {report, #{what := upstream_error_response, provider := openrouter} = Event}}, Pid) ->
+            Pid ! {upstream_error_response, Event},
+            stop;
+        (_Event, _Pid) ->
+            ignore
+    end,
+    ok = logger:add_primary_filter(upstream_error_capture, {Capture, self()}),
+    try
+        check_stream_http_error(Config),
+        receive {upstream_error_response, Event} -> ct:fail(Event) after 0 -> ok end,
+        ok = application:set_env(erl_openrouter, log_upstream_errors, true),
+        check_stream_http_error(Config),
+        receive
+            {upstream_error_response, Report} ->
+                ?assertMatch(#{status := 503, request_id := <<"stream-wire-503">>,
+                               body_sample := Sample, body_truncated := true}, Report)
+        after 1000 ->
+            ct:fail(upstream_response_not_sampled)
+        end,
+        ?assertEqual(2, mock_openrouter:request_count())
+    after
+        ok = application:unset_env(erl_openrouter, log_upstream_errors),
+        ok = logger:remove_primary_filter(upstream_error_capture)
+    end.
+
+check_stream_http_error(Config) ->
+    {Ref, _Worker} = start_stream(Config),
+    ?assertMatch([{error, #api_error{code = 503, metadata = #{request_id := <<"stream-wire-503">>}}}],
+                 collect_events(Ref, 1000)).
 
 %% -- Helpers ---------------------------------------------------------
 
